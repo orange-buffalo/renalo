@@ -92,12 +92,41 @@ class DocumentationScreenshotsPlaywrightTest : IntegrationTestSupport() {
 
     @Test
     fun capturesApplicationFeatureTour(page: Page) {
-        resetScreenshotDirectory()
         val fixture = createGuitaristBudgetFixture()
 
         DocumentationLayout.entries.forEach { layout ->
             page.setViewportSize(layout.width, layout.height)
             captureFeatureTour(page, fixture, layout)
+        }
+    }
+
+    @Test
+    fun capturesOfflineEntries(page: Page) {
+        val fixture = createGuitaristBudgetFixture()
+        val user = fixture.musician
+        val token = api().login(user.username, "stage-door-password")
+        setStoredToken(page, token)
+        for (layout in DocumentationLayout.entries) {
+            page.setViewportSize(layout.width, layout.height)
+            page.navigate("http://localhost:${server.port}/expenses/create")
+            page.getByLabel("Category").click()
+            page.locator(".searchable-dropdown-popover .searchable-dropdown-option").first().click()
+            page.locator("input[name='amount']").fill("12.50")
+            page.context().setOffline(true)
+            try {
+                assertThat(page.getByText("You can still save entries on this device.", Page.GetByTextOptions().setExact(false))).isVisible()
+                capture(page, layout, "46-offline-form")
+                page.getByRole(AriaRole.BUTTON, Page.GetByRoleOptions().setName("Create expense")).click()
+                assertThat(page.getByText("Reconnect to browse and filter your history.")).isVisible()
+                page.clock().fastForward(11_000)
+                assertThat(page.getByLabel("Dismiss notification")).hasCount(0)
+                page.getByRole(AriaRole.BUTTON, Page.GetByRoleOptions().setName("Open account menu")).click()
+                assertThat(page.getByText("Offline · 1 pending entry")).isVisible()
+                capture(page, layout, "45-offline-queue")
+            } finally {
+                page.context().setOffline(false)
+            }
+            page.waitForFunction("() => !Object.keys(localStorage).some(k => k.startsWith('renalo.entry-outbox'))")
         }
     }
 
@@ -741,7 +770,8 @@ class DocumentationScreenshotsPlaywrightTest : IntegrationTestSupport() {
         )
     }
 
-    private fun resetScreenshotDirectory() {
+    @org.junit.jupiter.api.BeforeAll
+    fun resetScreenshotDirectory() {
         if (Files.exists(screenshotRoot)) {
             Files.walk(screenshotRoot).use { paths ->
                 paths.sorted(Comparator.reverseOrder()).forEach(Files::delete)

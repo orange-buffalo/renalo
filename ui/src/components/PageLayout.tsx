@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   BarChartSquare02,
   CreditCard02,
   DownloadCloud01,
@@ -15,10 +16,12 @@ import { Button as AriaButton } from "react-aria-components";
 import { useLocation, useNavigate } from "react-router";
 import { useAppState } from "@/AppState";
 import { clearAuthToken, type UserType } from "@/api/auth";
+import { discardRejected } from "@/api/offlineEntries";
 import { NavButton } from "@/components/untitled/application/app-navigation/base-components/nav-button";
 import type { NavItemType } from "@/components/untitled/application/app-navigation/config";
 import { Avatar } from "@/components/untitled/base/avatar/avatar";
 import { AvatarLabelGroup } from "@/components/untitled/base/avatar/avatar-label-group";
+import { Button } from "@/components/untitled/base/buttons/button";
 import { Dropdown } from "@/components/untitled/base/dropdown/dropdown";
 import { cx } from "@/utils/cx";
 import { logoUrl } from "@/utils/logo";
@@ -40,7 +43,10 @@ export function PageLayout({
   className,
   children,
 }: PageLayoutProps) {
-  const { profile, settings, setProfile, setSettings } = useAppState();
+  const { profile, settings, setProfile, setSettings, offline, pending } =
+    useAppState();
+  const syncStatus = `${offline ? "Offline" : "Online"} · ${pending.length} pending ${pending.length === 1 ? "entry" : "entries"}`;
+  const rejected = pending[0]?.rejected ? pending[0] : undefined;
   const location = useLocation();
   const navigate = useNavigate();
   const navigationItems = getNavigationItems(
@@ -141,7 +147,15 @@ export function PageLayout({
                   aria-label="Open account menu"
                   className="standard-page-account-trigger group"
                 >
-                  <Avatar size="sm" placeholderIcon={User01} rounded />
+                  <span className="relative inline-flex">
+                    <Avatar size="sm" placeholderIcon={User01} rounded />
+                    {(offline || pending.length > 0) && (
+                      <AlertTriangle
+                        aria-label={syncStatus}
+                        className="absolute -right-1 -bottom-1 size-4 rounded-full bg-white text-warning-primary"
+                      />
+                    )}
+                  </span>
                   <span className="standard-page-account-labels">
                     <span>{profile.username}</span>
                     <span>{profile.type}</span>
@@ -160,6 +174,41 @@ export function PageLayout({
                       rounded
                     />
                   </div>
+                  {(offline || pending.length > 0) && (
+                    <div
+                      className="border-t border-secondary px-4 py-3 text-sm text-secondary"
+                      role="status"
+                    >
+                      <strong>{syncStatus}</strong>
+                      <p>
+                        {rejected
+                          ? "The server rejected the first change. The queue is paused."
+                          : pending.length
+                            ? "Changes stay on this device until Renalo syncs them."
+                            : "New entries will wait on this device."}
+                      </p>
+                      {rejected && (
+                        <>
+                          <p className="break-words">
+                            {rejected.method === "POST" ? "New" : "Edited"}{" "}
+                            {rejected.path.includes("funds-transfers")
+                              ? "transfer"
+                              : rejected.path.includes("EXPENSE")
+                                ? "expense"
+                                : "income"}{" "}
+                            · {JSON.parse(rejected.body).date}
+                          </p>
+                          <Button
+                            size="sm"
+                            color="secondary"
+                            onPress={() => discardRejected(rejected)}
+                          >
+                            Discard rejected change
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  )}
                   <Dropdown.Menu selectionMode="none" aria-label="Account menu">
                     {profile.type === "USER" && (
                       <Dropdown.Item

@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { Profile } from "@/api/auth";
 import {
   clearAuthToken,
@@ -9,12 +9,22 @@ import {
   redirectToLoginForExpiredSession,
   refreshAccessToken,
 } from "@/api/auth";
-import { isAccessTokenDueForRefresh } from "@/api/client";
+import { entryOwner, isAccessTokenDueForRefresh } from "@/api/client";
+import { isOffline, NetworkUnavailable, useOffline } from "@/api/connectivity";
+import { fetchExpenseCategories } from "@/api/expenseCategories";
+import { fetchIncomeCategories } from "@/api/incomeCategories";
+import {
+  onQueueChange,
+  pendingEntries,
+  syncPendingEntries,
+} from "@/api/offlineEntries";
 import { fetchSystemSettings, type SystemSettings } from "@/api/system";
+import { fetchTrackingAccounts } from "@/api/trackingAccounts";
 import {
   createDefaultTransactionDateFilter,
   type TransactionDateFilterValue,
 } from "@/components/DateRangeFilter";
+import { showNotification } from "@/components/untitled/application/notifications/notifications";
 
 type AuthStatus = "checking" | "authenticated" | "anonymous";
 const accessTokenRefreshLeadTimeMs = 30_000;
@@ -25,6 +35,9 @@ const failedRefreshRetryDelayMs = 5_000;
 const maxFailedRefreshRetryDelayMs = 60_000;
 
 type AppState = {
+  offline: boolean;
+  pending: ReturnType<typeof pendingEntries>;
+  syncRevision: number;
   authStatus: AuthStatus;
   profile?: Profile;
   settings?: SystemSettings;
@@ -44,6 +57,95 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       createDefaultTransactionDateFilter(new Date()),
     );
   const [authStatus, setAuthStatus] = useState<AuthStatus>("checking");
+  const offline = useOffline();
+  const [pending, setPending] = useState<ReturnType<typeof pendingEntries>>([]);
+  const [syncRevision, setSyncRevision] = useState(0);
+  const wasOffline = useRef(offline);
+  useEffect(() => {
+    if (offline && !wasOffline.current && profile?.type === "USER") {
+      showNotification({
+        tone: "info",
+        title: "You’re offline",
+        description:
+          "You can still save entries on this device. History and filters will return when you reconnect.",
+      });
+    }
+    wasOffline.current = offline;
+  }, [offline, profile]);
+
+  useEffect(() => {
+    if (!profile || !entryOwner()) {
+      setPending([]);
+      return;
+    }
+    const update = () => setPending(pendingEntries());
+    update();
+    return onQueueChange(update);
+  }, [profile]);
+  useEffect(() => {
+    if (!profile || !entryOwner() || offline) return;
+    let active = true;
+    const prepare = async () => {
+      if (!("serviceWorker" in navigator)) {
+        await Promise.all([
+          fetchTrackingAccounts(),
+          fetchExpenseCategories(),
+          fetchIncomeCategories(),
+        ]);
+        return;
+      }
+      // ready also covers the first visit, before a worker controls the page.
+      const registration = await navigator.serviceWorker.ready;
+      const token = getAuthToken();
+      const owner = entryOwner(token);
+      if (active && !isOffline() && owner && token) {
+        registration.active?.postMessage({
+          type: "prepare-entry-options",
+          owner,
+          token,
+        });
+      }
+    };
+    const prepareWhileVisible = () => {
+      if (document.visibilityState === "visible")
+        void prepare().catch((error) =>
+          console.warn("Could not prepare offline forms", error),
+        );
+    };
+    void prepare().catch((error) =>
+      console.warn("Could not prepare offline forms", error),
+    );
+    const prepareTimer = window.setInterval(prepareWhileVisible, 5 * 60_000);
+    document.addEventListener("visibilitychange", prepareWhileVisible);
+    navigator.serviceWorker?.addEventListener(
+      "controllerchange",
+      prepareWhileVisible,
+    );
+    const sync = () => {
+      if (!pendingEntries().length) return;
+      void syncPendingEntries()
+        .then((changed) => {
+          if (changed) setSyncRevision((n) => n + 1);
+        })
+        .catch((error) => console.warn("Entry sync interrupted", error));
+    };
+    sync();
+    const timer = window.setInterval(sync, 15000);
+    window.addEventListener("focus", sync);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      active = false;
+      window.clearInterval(prepareTimer);
+      document.removeEventListener("visibilitychange", prepareWhileVisible);
+      navigator.serviceWorker?.removeEventListener(
+        "controllerchange",
+        prepareWhileVisible,
+      );
+      window.clearInterval(timer);
+      window.removeEventListener("focus", sync);
+      document.removeEventListener("visibilitychange", sync);
+    };
+  }, [profile, offline]);
 
   useEffect(() => {
     if (authStatus !== "checking") {
@@ -68,8 +170,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       }
 
       const expiresAt = getAuthTokenExpirationTime(token);
-      if (isAccessTokenDueForRefresh(token)) {
-        const refreshedToken = await refreshAccessToken();
+      if (!isOffline() && isAccessTokenDueForRefresh(token)) {
+        const refreshedToken = await refreshAccessToken().catch((error) => {
+          if (error instanceof NetworkUnavailable) return token;
+          throw error;
+        });
         if (!refreshedToken) {
           if (!expiresAt || expiresAt <= Date.now()) {
             clearAuthToken();
@@ -94,11 +199,11 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           setSettings(restoredSettings);
           setAuthStatus("authenticated");
         })
-        .catch(() => {
+        .catch((error) => {
           if (!isActive) {
             return;
           }
-          clearAuthToken();
+          if (!(error instanceof NetworkUnavailable)) clearAuthToken();
           setProfile(undefined);
           setSettings(undefined);
           setAuthStatus("anonymous");
@@ -260,6 +365,9 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   return (
     <AppStateContext.Provider
       value={{
+        offline,
+        pending,
+        syncRevision,
         authStatus,
         profile,
         settings,

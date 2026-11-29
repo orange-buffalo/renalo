@@ -58,6 +58,31 @@ class ExpenseApiTest : IntegrationTestSupport() {
     lateinit var passwordHasher: PasswordHasher
 
     @Test
+    fun deduplicatesDeviceWritesAndRejectsMismatchedOwnerOrPayload() {
+        val alice = saveUser("alice", UserType.USER)
+        val bob = saveUser("bob", UserType.USER)
+        val account = saveAccount(alice, "Main", "AUD")
+        val category = saveCategory(alice, "Groceries")
+        val path = "/api/tracking/transactions/EXPENSE"
+        val token = api().login("alice", "password")
+        val key = "${alice.id}:${java.util.UUID.randomUUID()}"
+        val body = expenseJson(account, category, "2026-06-15", 1234, "Milk")
+        fun post(data: String = body, ownerToken: String = token) =
+            api().postJson(path, data, ownerToken, operationKey = key)
+        post(ownerToken = api().login(bob.username, "password")).statusCode().shouldBe(400)
+        post(body.replace("1234", "-1")).statusCode().shouldBe(400)
+        val saved = post()
+        saved.statusCode().shouldBe(201)
+        post().statusCode().shouldBe(204)
+        post(body.replace("Milk", "Other")).statusCode().shouldBe(409)
+        val id = expenseRepository.findByUserIdAndTypeOrderByDateDesc(alice.id!!, TransactionType.EXPENSE).single().id
+        saved.body().shouldEqualJson("""
+            {"id":$id,"trackingAccount":{"id":${account.id},"name":"Main","currency":"AUD"},
+             "category":{"id":${category.id},"name":"Groceries"},"date":"2026-06-15","amountMinor":1234,"notes":"Milk"}
+        """)
+    }
+
+    @Test
     fun requiresRegularUserForExpenses() {
         val alice = saveUser("alice", UserType.USER)
         val account = saveAccount(alice, "Main", "AUD")

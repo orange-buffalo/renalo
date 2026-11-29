@@ -196,7 +196,7 @@ class PasskeyService(
         passkeyCredentialRepository.update(credential)
         passkeyChallengeRepository.deleteByRequestId(challenge.requestId)
 
-        val accessToken = accessTokenService.issueAccessToken(user.username, user.type)
+        val accessToken = accessTokenService.issueAccessToken(user)
         return PasskeyAuthenticationResult(
             token = accessToken,
             userId = user.id ?: throw PasskeyOperationException("Persisted user is missing id"),

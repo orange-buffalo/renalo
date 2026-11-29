@@ -5,6 +5,7 @@ import io.micronaut.http.annotation.Body
 import io.micronaut.http.annotation.Controller
 import io.micronaut.http.annotation.Delete
 import io.micronaut.http.annotation.Get
+import io.micronaut.http.annotation.Header
 import io.micronaut.http.annotation.Patch
 import io.micronaut.http.annotation.Post
 import io.micronaut.http.annotation.QueryValue
@@ -17,6 +18,7 @@ import java.time.LocalDate
 @Controller("/api/tracking/funds-transfers")
 @Secured(UserRoles.USER)
 class FundsTransferController(
+    private val receipts: EntryWriteReceipts,
     private val userRepository: UserRepository,
     private val fundsTransferService: FundsTransferService,
 ) {
@@ -62,19 +64,26 @@ class FundsTransferController(
     }
 
     @Post
-    fun createTransfer(authentication: Authentication, @Body request: SaveFundsTransferRequest): HttpResponse<*> {
+    fun createTransfer(
+        authentication: Authentication,
+        @Body request: SaveFundsTransferRequest,
+        @Header("Idempotency-Key") key: String?,
+    ): HttpResponse<*> {
         val user = userRepository.findByUsername(authentication.name)
             ?: return HttpResponse.unauthorized<Any>()
 
-        return when (val result = fundsTransferService.createTransfer(user.id!!, request)) {
-            is SaveFundsTransferResult.Saved -> HttpResponse.created(result.transfer.toResponse())
-            SaveFundsTransferResult.BadRequest -> HttpResponse.badRequest<Any>()
-            SaveFundsTransferResult.NotFound -> HttpResponse.notFound<Any>()
+        return receipts.apply(user.id!!, key, "transfer/create", request) {
+            when (val result = fundsTransferService.createTransfer(user.id!!, request)) {
+                is SaveFundsTransferResult.Saved -> HttpResponse.created(result.transfer.toResponse())
+                SaveFundsTransferResult.BadRequest -> HttpResponse.badRequest<Any>()
+                SaveFundsTransferResult.NotFound -> HttpResponse.notFound<Any>()
+            }
         }
     }
 
     @Patch("/{transferId}")
     fun updateTransfer(
+        @Header("Idempotency-Key") key: String?,
         transferId: Long,
         authentication: Authentication,
         @Body request: SaveFundsTransferRequest,
@@ -82,10 +91,12 @@ class FundsTransferController(
         val user = userRepository.findByUsername(authentication.name)
             ?: return HttpResponse.unauthorized<Any>()
 
-        return when (val result = fundsTransferService.updateTransfer(user.id!!, transferId, request)) {
-            is SaveFundsTransferResult.Saved -> HttpResponse.ok(result.transfer.toResponse())
-            SaveFundsTransferResult.BadRequest -> HttpResponse.badRequest<Any>()
-            SaveFundsTransferResult.NotFound -> HttpResponse.notFound<Any>()
+        return receipts.apply(user.id!!, key, "transfer/$transferId", request) {
+            when (val result = fundsTransferService.updateTransfer(user.id!!, transferId, request)) {
+                is SaveFundsTransferResult.Saved -> HttpResponse.ok(result.transfer.toResponse())
+                SaveFundsTransferResult.BadRequest -> HttpResponse.badRequest<Any>()
+                SaveFundsTransferResult.NotFound -> HttpResponse.notFound<Any>()
+            }
         }
     }
 

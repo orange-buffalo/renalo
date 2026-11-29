@@ -1,6 +1,7 @@
 import { CalendarDate } from "@internationalized/date";
 import { type FormEvent, useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router";
+import { NetworkUnavailable } from "@/api/connectivity";
 import {
   fetchTrackingAccounts,
   type TrackingAccount,
@@ -13,6 +14,7 @@ import {
   type TransactionApiConfig,
   updateTransaction,
 } from "@/api/transactions";
+import { notifyQueued } from "@/components/entriesNotifications";
 import { FormLoadingOverlay } from "@/components/FormLoadingOverlay";
 import { MoneyInput } from "@/components/MoneyInput";
 import { PageLayout } from "@/components/PageLayout";
@@ -199,9 +201,13 @@ export function TransactionFormPage({
         setCategoryId((currentCategoryId) => currentCategoryId ?? undefined);
         setIsLoadingOptions(false);
       })
-      .catch(() => {
+      .catch((error) => {
         if (isActive) {
-          setError(config.optionsLoadError);
+          setError(
+            error instanceof NetworkUnavailable
+              ? "Reconnect once to load accounts and categories on this device."
+              : config.optionsLoadError,
+          );
           setIsLoadingOptions(false);
         }
       });
@@ -235,9 +241,13 @@ export function TransactionFormPage({
         setNotes(loadedTransaction.notes ?? "");
         setIsLoadingTransaction(false);
       })
-      .catch(() => {
+      .catch((error) => {
         if (isActive) {
-          setError(config.loadError);
+          setError(
+            error instanceof NetworkUnavailable
+              ? "Reconnect to open this entry for editing."
+              : config.loadError,
+          );
           setIsLoadingTransaction(false);
         }
       });
@@ -469,10 +479,15 @@ export function TransactionFormPage({
     setError(undefined);
 
     try {
+      let queued: boolean;
       if (isEditing) {
-        await updateTransaction(config.api, Number(transactionId), payload);
+        queued = await updateTransaction(
+          config.api,
+          Number(transactionId),
+          payload,
+        );
       } else {
-        await createTransaction(config.api, payload);
+        queued = await createTransaction(config.api, payload);
         if (isRecurring) {
           storeRecurrenceConfiguration(config.storageKey, {
             schedule: recurrenceSchedule,
@@ -482,6 +497,7 @@ export function TransactionFormPage({
           });
         }
       }
+      if (queued) notifyQueued();
       navigate(config.routeBasePath, { replace: true });
     } catch {
       setError(config.saveError);
@@ -731,6 +747,9 @@ export function TransactionFormPage({
               size="sm"
               type="submit"
               isLoading={isSubmitting}
+              isDisabled={
+                !accounts || !categories || (isEditing && !loadedTransaction)
+              }
             >
               {isEditing ? config.saveButtonLabel : config.createButtonLabel}
             </Button>

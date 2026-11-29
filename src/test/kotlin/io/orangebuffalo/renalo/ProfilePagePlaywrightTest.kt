@@ -11,6 +11,12 @@ import io.micronaut.context.annotation.Property
 import io.micronaut.test.extensions.junit5.annotation.MicronautTest
 import io.orangebuffalo.renalo.test.IntegrationTestSupport
 import io.orangebuffalo.renalo.test.TestAuthTokens
+import io.orangebuffalo.renalo.tracking.TrackingAccount
+import io.orangebuffalo.renalo.tracking.TrackingAccountRepository
+import io.orangebuffalo.renalo.tracking.ExpenseCategory
+import io.orangebuffalo.renalo.tracking.ExpenseCategoryRepository
+import io.orangebuffalo.renalo.tracking.IncomeCategory
+import io.orangebuffalo.renalo.tracking.IncomeCategoryRepository
 import io.orangebuffalo.renalo.user.PasswordHasher
 import io.orangebuffalo.renalo.user.User
 import io.orangebuffalo.renalo.user.UserRepository
@@ -29,6 +35,45 @@ class ProfilePagePlaywrightTest : IntegrationTestSupport() {
 
     @Inject
     lateinit var testAuthTokens: TestAuthTokens
+
+    @Test
+    fun preparesAllOfflineEntryFormsFromProfile(
+        page: Page,
+        accounts: TrackingAccountRepository,
+        expenses: ExpenseCategoryRepository,
+        incomes: IncomeCategoryRepository,
+    ) {
+        val owner = saveUser("alice", "password", UserType.USER).id!!
+        accounts.save(TrackingAccount(userId = owner, name = "Wallet", currency = "AUD", initialBalanceMinor = 0, isDefault = true))
+        accounts.save(TrackingAccount(userId = owner, name = "Savings", currency = "AUD", initialBalanceMinor = 0, isDefault = false))
+        expenses.save(ExpenseCategory(userId = owner, name = "Groceries"))
+        incomes.save(IncomeCategory(userId = owner, name = "Salary"))
+        setStoredToken(page, api().login("alice", "password"))
+        val origin = "http://localhost:${server.port}"
+        page.navigate("$origin/profile")
+        assertThat(page.getByRole(AriaRole.HEADING, Page.GetByRoleOptions().setName("My profile"))).isVisible()
+        page.waitForFunction(
+            "async () => !!navigator.serviceWorker.controller && (await (await caches.open('renalo-entry-options-v1:$owner')).keys()).length === 3",
+        )
+
+        page.context().setOffline(true)
+        try {
+            for ((route, label, option) in listOf(
+                Triple("expenses", "Category", "Groceries"),
+                Triple("incomes", "Income category", "Salary"),
+            )) {
+                page.navigate("$origin/$route/create")
+                assertThat(page.locator("form").getByLabel("Account")).containsText("Wallet")
+                page.getByLabel(label, Page.GetByLabelOptions().setExact(true)).click()
+                assertThat(page.locator(".searchable-dropdown-popover").getByText(option)).isVisible()
+            }
+            page.navigate("$origin/transfers/create")
+            assertThat(page.getByLabel("Source account")).containsText("Wallet")
+            assertThat(page.getByLabel("Target account")).containsText("Savings")
+        } finally {
+            page.context().setOffline(false)
+        }
+    }
 
     @Test
     fun changesPasswordFromProfilePage(page: Page) {

@@ -1,4 +1,5 @@
 import { apiRequest } from "@/api/client";
+import { formInput, saveEntry } from "./offlineEntries";
 
 export type FundsTransferAccount = {
   id: number;
@@ -63,26 +64,19 @@ export function fetchFundsTransfers(
 }
 
 export function fetchFundsTransfer(transferId: number) {
-  return apiRequest<FundsTransfer>(`${fundsTransfersPath}/${transferId}`);
+  const path = `${fundsTransfersPath}/${transferId}`;
+  return formInput("transfer", path, () => apiRequest<FundsTransfer>(path));
 }
 
 export function createFundsTransfer(transfer: SaveFundsTransfer) {
-  return apiRequest<FundsTransfer>(fundsTransfersPath, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(transfer),
-  });
+  return saveEntry(fundsTransfersPath, "POST", transfer);
 }
 
 export function updateFundsTransfer(
   transferId: number,
   transfer: SaveFundsTransfer,
 ) {
-  return apiRequest<FundsTransfer>(`${fundsTransfersPath}/${transferId}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(transfer),
-  });
+  return saveEntry(`${fundsTransfersPath}/${transferId}`, "PATCH", transfer);
 }
 
 export function deleteFundsTransfer(transferId: number) {

@@ -1,4 +1,5 @@
 import { apiRequest } from "@/api/client";
+import { formInput } from "./offlineEntries";
 
 export type ExpenseCategory = {
   id: number;
@@ -24,9 +25,9 @@ export function fetchExpenseCategories(options?: {
   includeArchived?: boolean;
 }) {
   const query = options?.includeArchived ? "?includeArchived=true" : "";
-  return apiRequest<ExpenseCategoryOverview[]>(
-    `/api/tracking/expense-categories${query}`,
-  );
+  const path = `/api/tracking/expense-categories${query}`;
+  const load = () => apiRequest<ExpenseCategoryOverview[]>(path);
+  return query ? load() : formInput("expenseCategories", path, load);
 }
 
 export function fetchExpenseCategory(categoryId: number) {

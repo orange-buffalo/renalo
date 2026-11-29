@@ -23,6 +23,7 @@ import java.time.LocalDate
 @Controller("/api/tracking/transactions")
 @Secured(UserRoles.USER)
 class TransactionController(
+    private val receipts: EntryWriteReceipts,
     private val userRepository: UserRepository,
     private val transactionService: TransactionService,
     private val timeProvider: TimeProvider,
@@ -63,6 +64,7 @@ class TransactionController(
 
     @Post("/{type}")
     fun createTransaction(
+        @Header("Idempotency-Key") key: String?,
         type: TransactionType,
         authentication: Authentication,
         @Body request: SaveTransactionRequest,
@@ -72,16 +74,17 @@ class TransactionController(
             ?: return HttpResponse.unauthorized<Any>()
         val clientTimeZone = parseClientTimeZone(timeZone) ?: return HttpResponse.badRequest<Any>()
 
-        return when (
-            val result = transactionService.createTransaction(user.id!!, type, request, timeProvider.today(clientTimeZone))
-        ) {
-            is SaveTransactionResult.Saved -> HttpResponse.created(result.transaction.toResponse())
-            SaveTransactionResult.BadRequest -> HttpResponse.badRequest<Any>()
+        return receipts.apply(user.id!!, key, "$type/create", request) {
+            when (val result = transactionService.createTransaction(user.id!!, type, request, timeProvider.today(clientTimeZone))) {
+                is SaveTransactionResult.Saved -> HttpResponse.created(result.transaction.toResponse())
+                SaveTransactionResult.BadRequest -> HttpResponse.badRequest<Any>()
+            }
         }
     }
 
     @Patch("/{type}/{transactionId}")
     fun updateTransaction(
+        @Header("Idempotency-Key") key: String?,
         type: TransactionType,
         transactionId: Long,
         authentication: Authentication,
@@ -90,18 +93,15 @@ class TransactionController(
     ): HttpResponse<*> {
         val user = userRepository.findByUsername(authentication.name)
             ?: return HttpResponse.unauthorized<Any>()
-        val existingTransaction = transactionService.findTransaction(user.id!!, type, transactionId)
-            ?: return HttpResponse.notFound<Any>()
         val clientTimeZone = parseClientTimeZone(timeZone) ?: return HttpResponse.badRequest<Any>()
-        return when (val result = transactionService.updateTransaction(
-            user.id!!,
-            type,
-            existingTransaction.transaction.id!!,
-            request,
-            timeProvider.today(clientTimeZone),
-        )) {
-            is SaveTransactionResult.Saved -> HttpResponse.ok(result.transaction.toResponse())
-            SaveTransactionResult.BadRequest -> HttpResponse.badRequest<Any>()
+        return receipts.apply(user.id!!, key, "$type/$transactionId", request) {
+            if (transactionService.findTransaction(user.id!!, type, transactionId) == null) return@apply HttpResponse.notFound<Any>()
+            when (val result = transactionService.updateTransaction(
+                user.id!!, type, transactionId, request, timeProvider.today(clientTimeZone),
+            )) {
+                is SaveTransactionResult.Saved -> HttpResponse.ok(result.transaction.toResponse())
+                SaveTransactionResult.BadRequest -> HttpResponse.badRequest<Any>()
+            }
         }
     }
 

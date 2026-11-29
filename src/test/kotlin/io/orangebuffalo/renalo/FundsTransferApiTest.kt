@@ -62,15 +62,13 @@ class FundsTransferApiTest : IntegrationTestSupport() {
         val travel = saveAccount(alice, "Travel", "EUR")
         val token = api().login("alice", "password")
 
-        val createResponse = api().postJson(
-            "/api/tracking/funds-transfers",
-            """
-                {"sourceAccountId":${main.id},"targetAccountId":${savings.id},"sourceAmountMinor":12345,"date":"2026-06-10"}
-            """.trimIndent(),
-            token,
-        )
+        val path = "/api/tracking/funds-transfers"
+        val createKey = "${alice.id}:${java.util.UUID.randomUUID()}"
+        val createBody = """{"sourceAccountId":${main.id},"targetAccountId":${savings.id},"sourceAmountMinor":12345,"date":"2026-06-10"}"""
+        val createResponse = api().postJson(path, createBody, token, operationKey = createKey)
 
         createResponse.statusCode().shouldBe(201)
+        api().postJson(path, createBody, token, operationKey = createKey).statusCode().shouldBe(204)
         val createdTransfer = fundsTransferRepository.findByUserIdOrderByDateDesc(alice.id!!).single()
         createdTransfer.targetAmountMinor.shouldBe(12345)
         createResponse.body().shouldEqualJson(
@@ -86,13 +84,12 @@ class FundsTransferApiTest : IntegrationTestSupport() {
             """.trimIndent(),
         )
 
-        val updateResponse = api().patchJson(
-            "/api/tracking/funds-transfers/${createdTransfer.id}",
-            """
-                {"sourceAccountId":${savings.id},"targetAccountId":${travel.id},"sourceAmountMinor":9900,"targetAmountMinor":6000,"date":"2026-06-12"}
-            """.trimIndent(),
-            token,
-        )
+        val editPath = "$path/${createdTransfer.id}"
+        val editKey = "${alice.id}:${java.util.UUID.randomUUID()}"
+        val editBody = """{"sourceAccountId":${savings.id},"targetAccountId":${travel.id},"sourceAmountMinor":9900,"targetAmountMinor":6000,"date":"2026-06-12"}"""
+        // The same key cannot be reused for a different destination, even with identical contents.
+        api().patchJson(editPath, createBody, token, operationKey = createKey).statusCode().shouldBe(409)
+        val updateResponse = api().patchJson(editPath, editBody, token, operationKey = editKey)
 
         updateResponse.statusCode().shouldBe(200)
         updateResponse.body().shouldEqualJson(
@@ -126,6 +123,8 @@ class FundsTransferApiTest : IntegrationTestSupport() {
         )
 
         api().delete("/api/tracking/funds-transfers/${createdTransfer.id}", token).statusCode().shouldBe(204)
+        // A delayed retry acknowledges the saved edit even after a later deletion.
+        api().patchJson(editPath, editBody, token, operationKey = editKey).statusCode().shouldBe(204)
         fundsTransferRepository.findById(createdTransfer.id!!).isPresent.shouldBe(false)
     }
 
