@@ -130,9 +130,15 @@ const shellHash = createHash("sha256")
   .update(JSON.stringify(offlineAssets))
   .digest("hex")
   .slice(0, 16);
+const worker = await Bun.build({
+  entrypoints: [join(srcDir, "sw.js")],
+  target: "browser",
+});
+if (!worker.success)
+  throw new AggregateError(worker.logs, "Service worker build failed");
 await writeFile(
   join(distDir, "sw.js"),
-  (await readFile(join(srcDir, "sw.js"), "utf8"))
+  (await worker.outputs[0].text())
     .replace("__SHELL_VERSION__", shellHash)
     .replace('["__ASSET_LIST__"]', JSON.stringify(offlineAssets)),
 );

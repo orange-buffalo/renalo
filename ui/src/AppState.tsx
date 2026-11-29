@@ -84,11 +84,43 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   }, [profile]);
   useEffect(() => {
     if (!profile || !entryOwner() || offline) return;
-    void Promise.all([
-      fetchTrackingAccounts(),
-      fetchExpenseCategories(),
-      fetchIncomeCategories(),
-    ]).catch((error) => console.warn("Could not prepare offline forms", error));
+    let active = true;
+    const prepare = async () => {
+      if (!("serviceWorker" in navigator)) {
+        await Promise.all([
+          fetchTrackingAccounts(),
+          fetchExpenseCategories(),
+          fetchIncomeCategories(),
+        ]);
+        return;
+      }
+      // ready also covers the first visit, before a worker controls the page.
+      const registration = await navigator.serviceWorker.ready;
+      const token = getAuthToken();
+      const owner = entryOwner(token);
+      if (active && !isOffline() && owner && token) {
+        registration.active?.postMessage({
+          type: "prepare-entry-options",
+          owner,
+          token,
+        });
+      }
+    };
+    const prepareWhileVisible = () => {
+      if (document.visibilityState === "visible")
+        void prepare().catch((error) =>
+          console.warn("Could not prepare offline forms", error),
+        );
+    };
+    void prepare().catch((error) =>
+      console.warn("Could not prepare offline forms", error),
+    );
+    const prepareTimer = window.setInterval(prepareWhileVisible, 5 * 60_000);
+    document.addEventListener("visibilitychange", prepareWhileVisible);
+    navigator.serviceWorker?.addEventListener(
+      "controllerchange",
+      prepareWhileVisible,
+    );
     const sync = () => {
       if (!pendingEntries().length) return;
       void syncPendingEntries()
@@ -102,6 +134,13 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     window.addEventListener("focus", sync);
     document.addEventListener("visibilitychange", sync);
     return () => {
+      active = false;
+      window.clearInterval(prepareTimer);
+      document.removeEventListener("visibilitychange", prepareWhileVisible);
+      navigator.serviceWorker?.removeEventListener(
+        "controllerchange",
+        prepareWhileVisible,
+      );
       window.clearInterval(timer);
       window.removeEventListener("focus", sync);
       document.removeEventListener("visibilitychange", sync);

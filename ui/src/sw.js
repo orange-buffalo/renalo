@@ -1,5 +1,39 @@
+import { entryOptionPaths, storeEntryOptions } from "./api/entryOptions";
+
 const shell = "renalo-shell-__SHELL_VERSION__";
 const assets = ["__ASSET_LIST__"];
+const preparing = new Map();
+self.addEventListener("message", (event) => {
+  if (
+    event.origin !== self.location.origin ||
+    event.data?.type !== "prepare-entry-options"
+  )
+    return;
+  const { owner, token } = event.data;
+  if (!owner || !token) return;
+  if (!preparing.has(token)) {
+    const prepare = Promise.all(
+      entryOptionPaths.map(async (path) => {
+        const response = await fetch(path, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+          credentials: "omit",
+          redirect: "error",
+        });
+        if (!response.ok)
+          throw new Error(`Entry options: ${path} returned ${response.status}`);
+        const value = await response.json();
+        if (!Array.isArray(value))
+          throw new Error(`Invalid entry options: ${path}`);
+        await storeEntryOptions(owner, path, value);
+      }),
+    )
+      .catch((error) => console.warn("Could not prepare offline forms", error))
+      .finally(() => preparing.delete(token));
+    preparing.set(token, prepare);
+  }
+  event.waitUntil(preparing.get(token));
+});
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches

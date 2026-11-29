@@ -1,5 +1,10 @@
 import { ApiError, apiStreamingRequest, entryOwner } from "./client";
 import { isOffline, NetworkUnavailable } from "./connectivity";
+import {
+  entryOptionPaths,
+  entryOptionsCache,
+  storeEntryOptions,
+} from "./entryOptions";
 
 // One storage record per save: a second tab cannot replace a first tab's
 // queue. Web Locks serialize delivery; the DB receipt covers lost responses.
@@ -144,18 +149,24 @@ export async function formInput<T>(
   const owner = entryOwner();
   if (!owner) return load();
   const storageKey = `renalo.entry-input.v1:${owner}:${slot}`;
+  const usesWorkerCache = entryOptionPaths.includes(path) && "caches" in window;
   try {
     if (isOffline()) throw new NetworkUnavailable();
     const value = await load();
     if (entryOwner() !== owner) throw new Error("Account changed");
     try {
-      localStorage.setItem(storageKey, JSON.stringify({ path, value }));
+      if (usesWorkerCache) await storeEntryOptions(owner, path, value);
+      else localStorage.setItem(storageKey, JSON.stringify({ path, value }));
     } catch (error) {
       console.warn("Could not cache offline form options", error);
     }
     return value;
   } catch (error) {
     if (error instanceof NetworkUnavailable && entryOwner() === owner) {
+      if (usesWorkerCache) {
+        const cached = await (await entryOptionsCache(owner)).match(path);
+        if (cached) return (await cached.json()) as T;
+      }
       const cached = JSON.parse(localStorage.getItem(storageKey) ?? "null");
       if (cached?.path === path) return cached.value as T;
     }
