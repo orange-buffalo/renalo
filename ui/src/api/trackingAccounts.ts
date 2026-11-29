@@ -1,4 +1,5 @@
 import { apiRequest } from "@/api/client";
+import { formInput } from "./offlineEntries";
 
 export type TrackingAccount = {
   id: number;
@@ -34,9 +35,9 @@ export function fetchTrackingAccounts(options?: { includeArchived?: boolean }) {
     params.set("includeArchived", "true");
   }
   const query = params.toString();
-  return apiRequest<TrackingAccountOverview[]>(
-    `/api/tracking/accounts${query ? `?${query}` : ""}`,
-  );
+  const path = `/api/tracking/accounts${query ? `?${query}` : ""}`;
+  const load = () => apiRequest<TrackingAccountOverview[]>(path);
+  return query ? load() : formInput("accounts", path, load);
 }
 
 export function fetchTrackingAccount(accountId: number) {

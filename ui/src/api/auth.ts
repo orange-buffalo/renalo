@@ -1,4 +1,5 @@
 import { ApiError, apiRequest, setAuthToken } from "@/api/client";
+import { formInput } from "./offlineEntries";
 
 export {
   ApiError,
@@ -57,7 +58,9 @@ export async function createAuthToken(
 }
 
 export async function fetchProfile() {
-  return apiRequest<Profile>("/api/profile");
+  return formInput("profile", "/api/profile", () =>
+    apiRequest<Profile>("/api/profile"),
+  );
 }
 
 export async function changePassword(

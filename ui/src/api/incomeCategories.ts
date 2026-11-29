@@ -1,4 +1,5 @@
 import { apiRequest } from "@/api/client";
+import { formInput } from "./offlineEntries";
 
 export type IncomeCategory = {
   id: number;
@@ -22,9 +23,9 @@ export type IncomeCategoryMergeSummary = {
 
 export function fetchIncomeCategories(options?: { includeArchived?: boolean }) {
   const query = options?.includeArchived ? "?includeArchived=true" : "";
-  return apiRequest<IncomeCategoryOverview[]>(
-    `/api/tracking/income-categories${query}`,
-  );
+  const path = `/api/tracking/income-categories${query}`;
+  const load = () => apiRequest<IncomeCategoryOverview[]>(path);
+  return query ? load() : formInput("incomeCategories", path, load);
 }
 
 export function fetchIncomeCategory(categoryId: number) {

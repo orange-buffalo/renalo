@@ -1,3 +1,5 @@
+import { networkFetch } from "./connectivity";
+
 const authTokenStorageKey = "renalo.authToken";
 export const accessTokenRefreshLeadTimeMs = 30_000;
 let isRedirectingToExpiredSessionLogin = false;
@@ -26,7 +28,7 @@ export function clearAuthToken() {
   localStorage.removeItem(authTokenStorageKey);
 }
 
-export function getAuthTokenExpirationTime(token: string) {
+function tokenClaims(token: string) {
   const [, payload] = token.split(".");
   if (!payload) {
     return undefined;
@@ -34,16 +36,38 @@ export function getAuthTokenExpirationTime(token: string) {
 
   try {
     const normalizedPayload = payload.replace(/-/g, "+").replace(/_/g, "/");
-    const decodedPayload = JSON.parse(window.atob(normalizedPayload)) as {
+    return JSON.parse(window.atob(normalizedPayload)) as {
       exp?: number;
+      userId?: string;
+      userType?: string;
     };
-    return typeof decodedPayload.exp === "number"
-      ? decodedPayload.exp * 1000
-      : undefined;
   } catch {
     return undefined;
   }
 }
+
+export function getAuthTokenExpirationTime(token: string) {
+  const exp = tokenClaims(token)?.exp;
+  return typeof exp === "number" ? exp * 1000 : undefined;
+}
+
+export function entryOwner(token = getAuthToken()) {
+  const claims = tokenClaims(token ?? "");
+  return claims?.userType === "USER" ? claims.userId : undefined;
+}
+
+// A form opened by one user must not stay active if another tab switches
+// accounts. Ordinary token renewals for the same user leave the form alone.
+window.addEventListener("storage", (event) => {
+  if (
+    event.key === authTokenStorageKey &&
+    (!event.newValue ||
+      !event.oldValue ||
+      entryOwner(event.oldValue) !== entryOwner(event.newValue))
+  ) {
+    window.location.reload();
+  }
+});
 
 export function isAccessTokenDueForRefresh(token: string) {
   const expiresAt = getAuthTokenExpirationTime(token);
@@ -65,7 +89,7 @@ export function refreshAccessToken() {
 
 async function requestAccessTokenRefresh(): Promise<string | null> {
   const token = getAuthToken();
-  const response = await fetch("/api/refresh-access-token", {
+  const response = await networkFetch("/api/refresh-access-token", {
     method: "POST",
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
     credentials: "same-origin",
@@ -76,8 +100,15 @@ async function requestAccessTokenRefresh(): Promise<string | null> {
   }
 
   const body = (await response.json()) as { token: string | null };
+  if (getAuthToken() !== token) return getAuthToken();
   if (body.token) {
+    const changedOwner =
+      entryOwner(token) && entryOwner(token) !== entryOwner(body.token);
     setAuthToken(body.token);
+    if (changedOwner) {
+      window.location.reload();
+      throw new Error("Account changed during session refresh");
+    }
   }
   return body.token;
 }
@@ -102,7 +133,7 @@ export async function apiStreamingRequest(
   // sleeps or the tab is frozen. A 401 therefore does not mean the session is
   // over: the remember-me cookie may still be able to issue a new access token.
   if (response.status === 401) {
-    const refreshedToken = await refreshAccessToken().catch(() => null);
+    const refreshedToken = await refreshAccessToken();
     if (refreshedToken) {
       response = await sendApiRequest(path, options);
     }
@@ -136,7 +167,7 @@ async function sendApiRequest(path: string, options: RequestInit) {
     headers.set("Authorization", `Bearer ${token}`);
   }
 
-  return fetch(path, {
+  return networkFetch(path, {
     ...options,
     headers,
   });

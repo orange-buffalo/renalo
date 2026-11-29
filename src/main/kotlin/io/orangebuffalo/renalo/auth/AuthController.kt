@@ -51,7 +51,7 @@ class AuthController(
                 .body(AuthErrorResponse("PASSWORD_SIGN_IN_DISABLED"))
         }
 
-        val token = accessTokenService.issueAccessToken(user.username, user.type)
+        val token = accessTokenService.issueAccessToken(user)
 
         val response = HttpResponse.ok(CreateAuthTokenResponse(token = token))
         if (request.rememberMe) {
@@ -74,7 +74,7 @@ class AuthController(
         if (rememberMeToken != null) {
             val rememberMe = rememberMeService.authenticate(rememberMeToken)
             if (rememberMe != null) {
-                val token = accessTokenService.issueAccessToken(rememberMe.user.username, rememberMe.user.type)
+                val token = accessTokenService.issueAccessToken(rememberMe.user)
                 return HttpResponse.ok(RefreshAccessTokenResponse(token = token))
                     .cookie(rememberMe.renewedCookie)
             }
@@ -106,7 +106,7 @@ class AuthController(
             return null
         }
 
-        return accessTokenService.issueAccessToken(user.username, user.type)
+        return accessTokenService.issueAccessToken(user)
     }
 
     @Get("/profile")

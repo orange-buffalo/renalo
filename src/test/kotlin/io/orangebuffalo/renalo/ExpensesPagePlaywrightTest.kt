@@ -59,6 +59,41 @@ class ExpensesPagePlaywrightTest : IntegrationTestSupport() {
     lateinit var testAuthTokens: TestAuthTokens
 
     @Test
+    fun queuesEditsAndCreatesAcrossOfflineRestart(page: Page) {
+        val alice = saveUser("alice")
+        val account = saveAccount(alice, "Main", "AUD", isDefault = true)
+        val category = saveCategory(alice, "Groceries")
+        val original = saveExpense(alice, account, category, TestTimeProvider.DEFAULT_DATE, 1200, "Original")
+        setStoredToken(page, api().login("alice", "password"))
+        page.navigate("http://localhost:${server.port}/expenses/${original.id}")
+        assertThat(page.getByLabel("Notes")).hasValue("Original")
+        page.waitForFunction("() => !!navigator.serviceWorker.controller")
+        page.context().setOffline(true)
+        try {
+            page.getByLabel("Notes").fill("Edited offline")
+            page.getByRole(AriaRole.BUTTON, Page.GetByRoleOptions().setName("Save expense")).click()
+            assertThat(page.getByText("Reconnect to browse and filter your history.")).isVisible()
+            page.reload()
+            page.getByRole(AriaRole.BUTTON, Page.GetByRoleOptions().setName("Add expense")).click()
+            selectCategoryOption(page, "Category", "Groceries")
+            page.locator("input[name='amount']").fill("3.45")
+            page.getByLabel("Notes").fill("Created offline")
+            page.getByRole(AriaRole.BUTTON, Page.GetByRoleOptions().setName("Create expense")).click()
+            page.getByRole(AriaRole.BUTTON, Page.GetByRoleOptions().setName("Open account menu")).click()
+            assertThat(page.getByText("Offline · 2 pending entries")).isVisible()
+            expenseRepository.findByUserIdAndTypeOrderByDateDesc(alice.id!!, TransactionType.EXPENSE)
+                .map { it.notes }.shouldContainExactly("Original")
+            page.keyboard().press("Escape")
+        } finally {
+            page.context().setOffline(false)
+        }
+        page.shouldEventuallyContainExpenseRows(
+            ExpenseRow("Groceries", "A$12.00", "Today", "Main", "Edited offline", "edit delete"),
+            ExpenseRow("Groceries", "A$3.45", "Today", "Main", "Created offline", "edit delete"),
+        )
+    }
+
+    @Test
     fun managesExpensesFromExpensesPage(page: Page) {
         val alice = saveUser("alice")
         val main = saveAccount(alice, "Main", "AUD", isDefault = true)

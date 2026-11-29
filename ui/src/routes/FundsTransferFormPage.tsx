@@ -1,6 +1,7 @@
 import { CalendarDate } from "@internationalized/date";
 import { type FormEvent, useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router";
+import { NetworkUnavailable } from "@/api/connectivity";
 import {
   createFundsTransfer,
   fetchFundsTransfer,
@@ -11,6 +12,7 @@ import {
   fetchTrackingAccounts,
   type TrackingAccount,
 } from "@/api/trackingAccounts";
+import { notifyQueued } from "@/components/entriesNotifications";
 import { FormLoadingOverlay } from "@/components/FormLoadingOverlay";
 import { MoneyInput } from "@/components/MoneyInput";
 import { PageLayout } from "@/components/PageLayout";
@@ -58,6 +60,7 @@ function FundsTransferFormPage({ mode }: { mode: "create" | "edit" }) {
   const [isLoadingOptions, setIsLoadingOptions] = useState(true);
   const [isLoadingTransfer, setIsLoadingTransfer] = useState(mode === "edit");
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [transferLoaded, setTransferLoaded] = useState(false);
 
   const isEditing = mode === "edit";
   const sourceAccount = accounts?.find(
@@ -115,10 +118,12 @@ function FundsTransferFormPage({ mode }: { mode: "create" | "edit" }) {
         }
         setIsLoadingOptions(false);
       })
-      .catch(() => {
+      .catch((error) => {
         if (isActive) {
           setError(
-            "Transfer options could not be loaded. Try again in a moment.",
+            error instanceof NetworkUnavailable
+              ? "Reconnect once to load accounts on this device."
+              : "Transfer options could not be loaded. Try again in a moment.",
           );
           setIsLoadingOptions(false);
         }
@@ -168,11 +173,16 @@ function FundsTransferFormPage({ mode }: { mode: "create" | "edit" }) {
           );
         }
         setDate(isoDateToCalendarDate(loadedTransfer.date));
+        setTransferLoaded(true);
         setIsLoadingTransfer(false);
       })
-      .catch(() => {
+      .catch((error) => {
         if (isActive) {
-          setError("Transfer could not be loaded. Try again in a moment.");
+          setError(
+            error instanceof NetworkUnavailable
+              ? "Reconnect to open this transfer for editing."
+              : "Transfer could not be loaded. Try again in a moment.",
+          );
           setIsLoadingTransfer(false);
         }
       });
@@ -378,11 +388,10 @@ function FundsTransferFormPage({ mode }: { mode: "create" | "edit" }) {
     setIsSubmitting(true);
     setError(undefined);
     try {
-      if (isEditing) {
-        await updateFundsTransfer(Number(transferId), payload);
-      } else {
-        await createFundsTransfer(payload);
-      }
+      const queued = isEditing
+        ? await updateFundsTransfer(Number(transferId), payload)
+        : await createFundsTransfer(payload);
+      if (queued) notifyQueued();
       navigate("/transfers", { replace: true });
     } catch {
       setError("Transfer could not be saved. Try again in a moment.");
@@ -503,6 +512,7 @@ function FundsTransferFormPage({ mode }: { mode: "create" | "edit" }) {
               size="sm"
               type="submit"
               isLoading={isSubmitting}
+              isDisabled={!accounts || (isEditing && !transferLoaded)}
             >
               {isEditing ? "Save transfer" : "Create transfer"}
             </Button>

@@ -1,41 +1,48 @@
-const ASSETS_CACHE = "renalo-assets-v1";
-const SHELL_CACHE = "renalo-shell-v1";
-
+const shell = "renalo-shell-__SHELL_VERSION__";
+const assets = ["__ASSET_LIST__"];
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(SHELL_CACHE).then((cache) => cache.add("/")));
-  self.skipWaiting();
-});
-
-self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
-      .keys()
-      .then((keys) =>
-        Promise.all(
-          keys
-            .filter((k) => k !== ASSETS_CACHE && k !== SHELL_CACHE)
-            .map((k) => caches.delete(k)),
-        ),
+      .open(shell)
+      .then((cache) =>
+        cache.addAll([new Request("/", { cache: "reload" }), ...assets]),
       ),
   );
-  clients.claim();
 });
-
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    (async () => {
+      for (const name of await caches.keys()) {
+        if (
+          name !== shell &&
+          (name.startsWith("renalo-shell-") || name === "renalo-assets-v1")
+        )
+          await caches.delete(name);
+      }
+      await self.clients.claim();
+    })(),
+  );
+});
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   const url = new URL(request.url);
-
-  if (url.pathname.startsWith("/assets/")) {
-    event.respondWith(
-      caches.match(request).then((cached) => cached || fetch(request)),
-    );
+  if (
+    request.method !== "GET" ||
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith("/api/")
+  )
     return;
-  }
-
   if (request.mode === "navigate") {
-    event.respondWith(fetch(request).catch(() => caches.match("/")));
-    return;
+    event.respondWith(
+      fetch(request).catch(() =>
+        caches.open(shell).then((cache) => cache.match("/")),
+      ),
+    );
+  } else if (url.pathname.startsWith("/assets/")) {
+    event.respondWith(
+      caches
+        .open(shell)
+        .then(async (cache) => (await cache.match(request)) || fetch(request)),
+    );
   }
-
-  event.respondWith(fetch(request));
 });

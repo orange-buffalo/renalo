@@ -49,6 +49,7 @@ export default defineConfig({
             { label: "Incomes", slug: "features/incomes" },
             { label: "Recurring entries", slug: "features/recurring-entries" },
             { label: "Transfers", slug: "features/transfers" },
+            { label: "Recording offline", slug: "features/offline" },
             { label: "Accounts", slug: "features/accounts" },
             { label: "Categories", slug: "features/categories" },
             { label: "Balance adjustments", slug: "features/adjustments" },

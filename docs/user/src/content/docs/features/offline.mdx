@@ -1,0 +1,24 @@
+---
+title: Recording offline
+description: Save expenses, incomes and transfers on your device and sync them when Renalo is reachable.
+---
+
+import ScreenshotPair from "../../../components/ScreenshotPair.astro";
+import desktop from "../../../assets/screenshots/desktop/45-offline-queue.png";
+import mobile from "../../../assets/screenshots/mobile/45-offline-queue.png";
+import formDesktop from "../../../assets/screenshots/desktop/46-offline-form.png";
+import formMobile from "../../../assets/screenshots/mobile/46-offline-form.png";
+
+The installed Renalo web app works offline in Chrome on Android. Open Renalo over HTTPS and sign in while connected at least once, so it can download the app, accounts and categories. Stay signed in if you expect to reopen Renalo offline.
+
+When the connection drops, **Expenses**, **Incomes** and **Transfers** still have an **Add** button. You can also finish editing an entry you opened before going offline. History, filtering, refunds and the dashboard need a connection.
+
+<ScreenshotPair desktop={formDesktop} mobile={formMobile} alt="Expense form with a notification explaining what works offline" />
+
+Saving offline keeps the change on this device. It does not affect balances or appear on another device yet. A warning on the profile icon opens the account menu, where you can see how many changes are pending.
+
+<ScreenshotPair desktop={desktop} mobile={mobile} alt="Offline expense history and account menu showing one pending entry" />
+
+Keep Renalo open or reopen it after reconnecting. Changes are sent in order; if your session has expired, sign back into the same account. Android can suspend a closed app, so you needn’t leave it running offline, but you should open it again to sync. Wait for the pending indicator to clear before removing the app or clearing site data.
+
+If the server rejects a change (for example because its entry was deleted elsewhere), the account menu identifies the rejected change. Discard it to let later changes sync, then open the online form to record a correction. Edits apply to the server at sync time; avoid editing the same entry on another device while an edit is pending.

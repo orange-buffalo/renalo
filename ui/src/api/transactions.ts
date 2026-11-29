@@ -1,4 +1,5 @@
 import { apiRequest } from "@/api/client";
+import { formInput, saveEntry } from "./offlineEntries";
 
 export type TransactionType = "EXPENSE" | "INCOME";
 
@@ -206,18 +207,15 @@ export function fetchTransaction(
   config: TransactionApiConfig,
   transactionId: number,
 ) {
-  return apiRequest<Transaction>(`${config.basePath}/${transactionId}`);
+  const path = `${config.basePath}/${transactionId}`;
+  return formInput(config.type, path, () => apiRequest<Transaction>(path));
 }
 
 export function createTransaction(
   config: TransactionApiConfig,
   transaction: SaveTransaction,
 ) {
-  return apiRequest<Transaction>(config.basePath, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(transaction),
-  });
+  return saveEntry(config.basePath, "POST", transaction);
 }
 
 export function updateTransaction(
@@ -225,11 +223,7 @@ export function updateTransaction(
   transactionId: number,
   transaction: SaveTransaction,
 ) {
-  return apiRequest<Transaction>(`${config.basePath}/${transactionId}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(transaction),
-  });
+  return saveEntry(`${config.basePath}/${transactionId}`, "PATCH", transaction);
 }
 
 export function deleteTransaction(

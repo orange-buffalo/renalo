@@ -60,7 +60,7 @@ class SignInLinkService(
             return null
         }
 
-        return accessTokenService.issueAccessToken(user.username, user.type)
+        return accessTokenService.issueAccessToken(user)
     }
 
     private fun cleanupExpiredLinks() {

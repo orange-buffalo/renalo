@@ -16,6 +16,13 @@ class SpaController(private val resourceResolver: ResourceResolver) {
     @Get(uri = "/", produces = [MediaType.TEXT_HTML])
     fun index(): HttpResponse<StreamedFile> = indexResponse()
 
+    @Get(uri = "/sw.js", produces = ["text/javascript"])
+    fun serviceWorker(): HttpResponse<StreamedFile> {
+        val resource = resourceResolver.getResource("classpath:public/sw.js").orElseThrow()
+        return HttpResponse.ok(StreamedFile(resource.openStream(), MediaType.of("text/javascript")))
+            .header(HttpHeaders.CACHE_CONTROL, "no-cache")
+    }
+
     @Get(uri = "/{path:^(?!api/|assets/|.*\\..*$).+}", produces = [MediaType.TEXT_HTML])
     fun route(path: String): HttpResponse<StreamedFile> = indexResponse()
 

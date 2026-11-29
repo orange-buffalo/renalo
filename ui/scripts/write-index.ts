@@ -7,7 +7,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const distDir = join(import.meta.dir, "..", "dist");
 const assetsDir = join(distDir, "assets");
@@ -101,6 +101,40 @@ await writeFile(
         : "",
     )
     .replace("{{script}}", `/assets/${script}`),
+);
+
+// Only static imports are required to start the app. Don't download the
+// optional Markdown/chart language packs on a metered Android connection.
+const shellFiles = new Set([
+  logoUrl,
+  logoExtendedUrl,
+  `/assets/${manifestName}`,
+]);
+if (stylesheet) shellFiles.add(`/assets/${stylesheet}`);
+const scanner = new Bun.Transpiler({ loader: "js" });
+async function includeScript(path: string) {
+  if (shellFiles.has(path)) return;
+  shellFiles.add(path);
+  const imports = scanner.scanImports(
+    await readFile(join(distDir, path), "utf8"),
+  );
+  for (const dependency of imports) {
+    if (dependency.kind === "import-statement")
+      await includeScript(join(dirname(path), dependency.path));
+  }
+}
+await includeScript(`/assets/${script}`);
+const offlineAssets = [...shellFiles].sort();
+const shellHash = createHash("sha256")
+  .update(await readFile(join(distDir, "index.html")))
+  .update(JSON.stringify(offlineAssets))
+  .digest("hex")
+  .slice(0, 16);
+await writeFile(
+  join(distDir, "sw.js"),
+  (await readFile(join(srcDir, "sw.js"), "utf8"))
+    .replace("__SHELL_VERSION__", shellHash)
+    .replace('["__ASSET_LIST__"]', JSON.stringify(offlineAssets)),
 );
 
 async function fingerprintStylesheet(assetList: string[]) {

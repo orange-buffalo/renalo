@@ -1,9 +1,15 @@
 import type { ReactNode } from "react";
-import { StrictMode } from "react";
+import { Fragment, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { createBrowserRouter, Navigate, RouterProvider } from "react-router";
+import {
+  createBrowserRouter,
+  Navigate,
+  RouterProvider,
+  useLocation,
+} from "react-router";
 import { AppStateProvider, useAppState } from "./AppState.tsx";
 import type { UserType } from "./api/auth.ts";
+import { OfflinePage } from "./components/OfflinePage";
 import { Notifications } from "./components/untitled/application/notifications/notifications.tsx";
 import { AccountAdjustmentsPage } from "./routes/AccountAdjustmentsPage.tsx";
 import { ActivateAccountPage } from "./routes/ActivateAccountPage.tsx";
@@ -310,7 +316,9 @@ function ProtectedRoute({
   requiresAiChat?: boolean;
   children: ReactNode;
 }) {
-  const { authStatus, profile, settings } = useAppState();
+  const { authStatus, profile, settings, offline, syncRevision } =
+    useAppState();
+  const { pathname } = useLocation();
 
   if (authStatus === "checking") {
     return null;
@@ -328,6 +336,11 @@ function ProtectedRoute({
     return <Navigate to={defaultRouteFor(profile.type)} replace />;
   }
 
+  if (/^\/(expenses|incomes|transfers)\/(create|\d+)\/?$/.test(pathname))
+    return children;
+  if (offline) return <OfflinePage path={pathname} />;
+  if (/^\/(tracking|expenses|incomes|transfers)\/?$/.test(pathname))
+    return <Fragment key={syncRevision}>{children}</Fragment>;
   return children;
 }
 

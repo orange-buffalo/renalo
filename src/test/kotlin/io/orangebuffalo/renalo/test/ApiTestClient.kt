@@ -43,10 +43,11 @@ class ApiTestClient(
         return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString())
     }
 
-    fun postJson(path: String, body: String, token: String?, timeZone: String? = null): HttpResponse<String> {
+    fun postJson(path: String, body: String, token: String?, timeZone: String? = null, operationKey: String? = null): HttpResponse<String> {
         val builder = HttpRequest.newBuilder(URI.create(server.url.toString() + path))
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body))
+        if (operationKey != null) builder.header("Idempotency-Key", operationKey)
         addTimeZone(builder, timeZone)
         if (token != null) {
             builder.header("Authorization", "Bearer $token")
@@ -78,10 +79,11 @@ class ApiTestClient(
         return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString())
     }
 
-    fun patchJson(path: String, body: String, token: String?, timeZone: String? = null): HttpResponse<String> {
+    fun patchJson(path: String, body: String, token: String?, timeZone: String? = null, operationKey: String? = null): HttpResponse<String> {
         val builder = HttpRequest.newBuilder(URI.create(server.url.toString() + path))
             .header("Content-Type", "application/json")
             .method("PATCH", HttpRequest.BodyPublishers.ofString(body))
+        if (operationKey != null) builder.header("Idempotency-Key", operationKey)
         addTimeZone(builder, timeZone)
         if (token != null) {
             builder.header("Authorization", "Bearer $token")
