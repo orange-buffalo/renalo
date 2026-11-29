@@ -2,6 +2,7 @@ package io.orangebuffalo.renalo
 
 import com.microsoft.playwright.Locator
 import com.microsoft.playwright.Page
+import com.microsoft.playwright.Route
 import com.microsoft.playwright.assertions.PlaywrightAssertions.assertThat
 import com.microsoft.playwright.options.AriaRole
 import io.kotest.matchers.collections.shouldContainExactly
@@ -57,6 +58,74 @@ class ExpensesPagePlaywrightTest : IntegrationTestSupport() {
 
     @Inject
     lateinit var testAuthTokens: TestAuthTokens
+
+    @Test
+    fun detectsDnsFailureOnAnIdlePageAndRejectsProxyRecoveryPage(page: Page) {
+        val alice = saveUser("alice")
+        saveAccount(alice, "Main", "AUD", isDefault = true)
+        setStoredToken(page, api().login("alice", "password"))
+        page.navigate("http://localhost:${server.port}/expenses")
+        assertThat(page.getByRole(AriaRole.HEADING, Page.GetByRoleOptions().setName("Expenses").setExact(true))).isVisible()
+        val probe = "**/api/reachability"
+        page.route(probe) { it.abort("namenotresolved") }
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        assertThat(page.getByText("Reconnect to browse and filter your history.")).isVisible()
+        page.evaluate("navigator.onLine").shouldBe(true)
+        page.unroute(probe)
+        page.route(probe) { it.fulfill(Route.FulfillOptions().setContentType("text/html").setBody("Service unavailable")) }
+        page.waitForResponse("**/api/reachability") { page.evaluate("window.dispatchEvent(new Event('focus'))") }
+        assertThat(page.getByText("Reconnect to browse and filter your history.")).isVisible()
+        page.unroute(probe)
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        assertThat(page.getByText("Reconnect to browse and filter your history.")).isHidden()
+    }
+
+    @Test
+    fun keepsExpensePendingDuringGatewayOutageWhileDeviceIsOnline(page: Page) {
+        val alice = saveUser("alice")
+        saveAccount(alice, "Main", "AUD", isDefault = true)
+        saveCategory(alice, "Groceries")
+        setStoredToken(page, api().login("alice", "password"))
+        page.navigate("http://localhost:${server.port}/expenses/create")
+        selectCategoryOption(page, "Category", "Groceries")
+        page.locator("input[name='amount']").fill("4.50")
+        page.getByLabel("Notes").fill("During outage")
+        page.waitForFunction("() => !!navigator.serviceWorker.controller")
+
+        val context = page.context()
+        val apiPattern = "**/api/**"
+        context.route(apiPattern) { route ->
+            val status = if (route.request().method() == "POST") 502 else 503
+            route.fulfill(Route.FulfillOptions().setStatus(status).setContentType("text/html").setBody("Gateway unavailable"))
+        }
+        try {
+            page.getByRole(AriaRole.BUTTON, Page.GetByRoleOptions().setName("Create expense")).click()
+            assertThat(page.getByText("Reconnect to browse and filter your history.")).isVisible()
+            page.evaluate("navigator.onLine").shouldBe(true)
+            // Fail the worker's network navigation as well: the PWA must still
+            // open and bootstrap from its saved shell, profile and settings.
+            val navigation = "**/expenses"
+            context.route(navigation) { route ->
+                route.fulfill(Route.FulfillOptions().setStatus(503).setContentType("text/html").setBody("Maintenance"))
+            }
+            try {
+                page.reload()
+                assertThat(page.getByText("Reconnect to browse and filter your history.")).isVisible()
+            } finally {
+                context.unroute(navigation)
+            }
+            page.getByRole(AriaRole.BUTTON, Page.GetByRoleOptions().setName("Open account menu")).click()
+            assertThat(page.getByText("Offline · 1 pending entry")).isVisible()
+            expenseRepository.findByUserIdAndTypeOrderByDateDesc(alice.id!!, TransactionType.EXPENSE).shouldBe(emptyList())
+            page.keyboard().press("Escape")
+        } finally {
+            context.unroute(apiPattern)
+        }
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        page.shouldEventuallyContainExpenseRows(
+            ExpenseRow("Groceries", "A$4.50", "Today", "Main", "During outage", "edit delete"),
+        )
+    }
 
     @Test
     fun queuesEditsAndCreatesAcrossOfflineRestart(page: Page) {

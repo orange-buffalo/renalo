@@ -23,6 +23,15 @@ class SystemSettingsApiTest : IntegrationTestSupport() {
     lateinit var passwordHasher: PasswordHasher
 
     @Test
+    fun reachabilityCanBeVerifiedWithoutAnActiveSession() {
+        val response = api().get("/api/reachability", null)
+        response.statusCode().shouldBe(204)
+        response.body().shouldBe("")
+        response.headers().firstValue("Cache-Control").orElse("").shouldBe("no-store")
+        response.headers().firstValue("X-Renalo-Reachable").orElse("").shouldBe("1")
+    }
+
+    @Test
     fun returnsSystemSettingsForAuthenticatedUser() {
         saveUser("alice", "password", UserType.USER)
         val token = api().login("alice", "password")

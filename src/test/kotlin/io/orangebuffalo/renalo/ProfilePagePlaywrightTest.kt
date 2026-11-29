@@ -59,7 +59,7 @@ class ProfilePagePlaywrightTest : IntegrationTestSupport() {
         page.context().setOffline(true)
         try {
             for ((route, label, option) in listOf(
-                Triple("expenses", "Expense category", "Groceries"),
+                Triple("expenses", "Category", "Groceries"),
                 Triple("incomes", "Income category", "Salary"),
             )) {
                 page.navigate("$origin/$route/create")

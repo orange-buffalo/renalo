@@ -1,4 +1,5 @@
 import { entryOptionPaths, storeEntryOptions } from "./api/entryOptions";
+import { backendUnavailable, fetchWithDeadline } from "./api/reachability";
 
 const shell = "renalo-shell-__SHELL_VERSION__";
 const assets = ["__ASSET_LIST__"];
@@ -14,7 +15,7 @@ self.addEventListener("message", (event) => {
   if (!preparing.has(token)) {
     const prepare = Promise.all(
       entryOptionPaths.map(async (path) => {
-        const response = await fetch(path, {
+        const response = await fetchWithDeadline(path, {
           headers: { Authorization: `Bearer ${token}` },
           cache: "no-store",
           credentials: "omit",
@@ -68,9 +69,21 @@ self.addEventListener("fetch", (event) => {
     return;
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request).catch(() =>
-        caches.open(shell).then((cache) => cache.match("/")),
-      ),
+      (async () => {
+        let response;
+        try {
+          response = await fetchWithDeadline(request);
+          if (!backendUnavailable(response.status)) return response;
+        } catch (error) {
+          if (!(error instanceof TypeError || error instanceof DOMException))
+            throw error;
+        }
+        return (
+          (await (await caches.open(shell)).match("/")) ??
+          response ??
+          Response.error()
+        );
+      })(),
     );
   } else if (url.pathname.startsWith("/assets/")) {
     event.respondWith(

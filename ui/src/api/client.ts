@@ -89,11 +89,15 @@ export function refreshAccessToken() {
 
 async function requestAccessTokenRefresh(): Promise<string | null> {
   const token = getAuthToken();
-  const response = await networkFetch("/api/refresh-access-token", {
-    method: "POST",
-    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-    credentials: "same-origin",
-  });
+  const response = await networkFetch(
+    "/api/refresh-access-token",
+    {
+      method: "POST",
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      credentials: "same-origin",
+    },
+    true,
+  );
 
   if (!response.ok) {
     throw new ApiError("Access token refresh failed", response.status);
@@ -167,10 +171,16 @@ async function sendApiRequest(path: string, options: RequestInit) {
     headers.set("Authorization", `Bearer ${token}`);
   }
 
-  return networkFetch(path, {
-    ...options,
-    headers,
-  });
+  return networkFetch(
+    path,
+    {
+      ...options,
+      headers,
+    },
+    headers.has("Idempotency-Key") ||
+      path === "/api/profile" ||
+      path === "/api/system-settings",
+  );
 }
 
 export function redirectToLoginForExpiredSession() {

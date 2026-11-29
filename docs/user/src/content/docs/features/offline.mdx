@@ -11,7 +11,9 @@ import formMobile from "../../../assets/screenshots/mobile/46-offline-form.png";
 
 The installed Renalo web app works offline in Chrome on Android. Open Renalo over HTTPS and sign in while connected. From any page, Renalo downloads the accounts and categories needed to add expenses, incomes and transfers. You don’t need to visit those forms first. Stay signed in if you expect to reopen Renalo offline.
 
-When the connection drops, **Expenses**, **Incomes** and **Transfers** still have an **Add** button. You can also finish editing an entry you opened before going offline. History, filtering, refunds and the dashboard need a connection.
+Offline means this device can’t reach Renalo, even if other websites still work. A DNS or routing failure, a connection timeout, or a gateway reporting that Renalo is unavailable (such as HTTP 502 or 503) can all trigger offline mode. Renalo checks for recovery automatically while it’s open.
+
+While offline, **Expenses**, **Incomes** and **Transfers** still have an **Add** button. You can also finish editing an entry you opened before going offline. History, filtering, refunds and the dashboard need a connection.
 
 <ScreenshotPair desktop={formDesktop} mobile={formMobile} alt="Expense form with a notification explaining what works offline" />
 

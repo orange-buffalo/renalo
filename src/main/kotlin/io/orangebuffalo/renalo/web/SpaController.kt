@@ -13,6 +13,12 @@ import io.micronaut.security.rules.SecurityRule
 @Controller
 @Secured(SecurityRule.IS_ANONYMOUS)
 class SpaController(private val resourceResolver: ResourceResolver) {
+    @Get("/api/reachability")
+    fun reachability(): HttpResponse<Any> =
+        HttpResponse.noContent<Any>()
+            .header("X-Renalo-Reachable", "1")
+            .header(HttpHeaders.CACHE_CONTROL, "no-store")
+
     @Get(uri = "/", produces = [MediaType.TEXT_HTML])
     fun index(): HttpResponse<StreamedFile> = indexResponse()
 
