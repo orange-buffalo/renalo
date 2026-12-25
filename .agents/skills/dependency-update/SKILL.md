@@ -187,25 +187,41 @@ remote collision. On another branch, check for unrelated commits before
 reusing it; if present, stop and ask.
 
 In OpenCode, leave the initial branch, commit and files intact. Record
-`git rev-parse --show-toplevel` and check that both tools below are available.
-Use two separate `execute` calls:
+`git rev-parse --show-toplevel`, `git rev-parse --path-format=absolute --git-common-dir`
+and `git branch --list` before creation. Check that both tools below are
+available. Use two separate `execute` calls:
 
 1. `return await tools.opencode.worktree_create({ name: "update-dependencies" })`
    (choose a unique suffix if the name is taken).
 2. `return await tools.opencode.session_move({ directory: "<directory>" })`
    with the exact absolute directory returned by the first call.
 
-After the move takes effect, in a new tool call verify that
-`git rev-parse --show-toplevel` matches that directory and differs from
-the original. Require a clean `git status --porcelain` and a new, nonempty
-`git branch --show-current` distinct from the base branch. If a tool is
-missing, a call fails or a check fails, stop and report the problem and any
-created path. Never fall back to the original checkout.
+After the move, verify in a new tool call that the top level is the returned
+directory, distinct from the original, with the same Git common directory.
+If resuming this step in the same session, verify the recorded worktree
+instead of creating another. Require a clean `git status --porcelain` and
+`git merge-base --is-ancestor HEAD <fetched-base>` before changing branches.
 
-Check for a remote branch of the same name. Stop on a collision or if HEAD
-is not an ancestor of the fetched base. Fast-forward the generated branch
-to that base with `git merge --ff-only` in the new worktree.
-Use the generated branch and the new worktree for base synchronization,
+**A detached HEAD is normal.** Check `git branch --show-current`:
+
+- Empty: in this new worktree create `chore/update-dependencies`. Check
+  both local and remote names first. On collision choose a fresh suffix
+  (`-2`, `-3`, …) and recheck both. Use
+  `git switch --no-track -c <unused-name> <fetched-base>` so the new
+  branch starts at the fetched commit without tracking the default branch.
+- Nonempty: require a branch created by this operation, distinct from the
+  default and absent on the remote. Run `git merge --ff-only <fetched-base>`.
+
+For GitHub compare `git branch --list 'chore/update-dependencies*'` with
+`gh api repos/<owner>/<repo>/git/matching-refs/heads/chore/update-dependencies --jq '.[].ref'`
+for the proposed names. Check the actual generated name if different.
+Failed lookups do not prove availability. Verify the chosen branch is now
+current, `HEAD` equals the fetched commit and the worktree is clean. Report
+the directory and branch. On any failed prerequisite or operation, stop
+and report the path and problem. Never reset, force or fall back to the
+original checkout.
+
+Use the verified branch and the new worktree for base synchronization,
 edits, verification, publishing, CI fixes and merge. Keep the session there.
 Avoid local branch deletion or checkout during merge cleanup. For GitHub,
 pass `--repo <owner>/<repo>` to `gh pr merge` for remote-only cleanup.
