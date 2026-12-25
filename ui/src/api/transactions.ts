@@ -68,10 +68,7 @@ export type TransactionSecondaryFilterParams = {
 };
 
 export type TransactionTimeSeriesGranularity =
-  | "AUTO"
-  | "DAY"
-  | "WEEK"
-  | "MONTH";
+  "AUTO" | "DAY" | "WEEK" | "MONTH";
 
 export type TransactionTimeSeries = {
   granularity: Exclude<TransactionTimeSeriesGranularity, "AUTO">;

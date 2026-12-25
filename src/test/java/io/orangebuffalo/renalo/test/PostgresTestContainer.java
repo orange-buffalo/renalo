@@ -4,7 +4,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 
 public final class PostgresTestContainer {
     // PostgreSQL 18.7-bookworm; Testcontainers requires digest-only image references.
-    private static final PostgreSQLContainer<?> CONTAINER = new PostgreSQLContainer<>("postgres@sha256:ece55f7868da684e400f82f1030a050718adbdd65c23aa500c486f6e2950dc0f")
+    private static final PostgreSQLContainer<?> CONTAINER = new PostgreSQLContainer<>("postgres@sha256:d010eedf02d9fddccef1645e12d6ea4154b2b412606e130bc2149740613fcbc0")
             .withDatabaseName("renalo_test")
             .withUsername("renalo")
             .withPassword("renalo");

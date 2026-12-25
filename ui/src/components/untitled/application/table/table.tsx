@@ -217,7 +217,7 @@ const TableHead = ({ className, tooltip, label, children, mobileRole, ...props }
 TableHead.displayName = "TableHead";
 
 interface TableRowProps<T extends object>
-    extends AriaRowProps<T>, Omit<ComponentPropsWithRef<"tr">, "children" | "className" | "onClick" | "slot" | "style" | "id"> {
+    extends AriaRowProps<T>, Omit<ComponentPropsWithRef<"tr">, "children" | "className" | "onBlur" | "onClick" | "onFocus" | "slot" | "style" | "id"> {
     highlightSelectedRow?: boolean;
     size?: "sm" | "md";
 }

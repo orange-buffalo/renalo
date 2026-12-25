@@ -6,11 +6,11 @@ import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.gradle.kotlin.dsl.register
 
 plugins {
-    id("io.micronaut.application") version "5.0.2"
-    id("org.jetbrains.kotlin.jvm") version "2.4.21"
-    id("org.jetbrains.kotlin.kapt") version "2.4.21"
-    id("com.google.cloud.tools.jib") version "3.5.4"
-    id("com.github.jmongard.git-semver-plugin") version "0.19.6"
+    id("io.micronaut.application") version "5.1.0"
+    id("org.jetbrains.kotlin.jvm") version "2.5.0"
+    id("org.jetbrains.kotlin.kapt") version "2.5.0"
+    id("com.google.cloud.tools.jib") version "3.5.6"
+    id("com.github.jmongard.git-semver-plugin") version "0.20.0"
     id("io.github.ben-manes.versions") version "0.67.0"
     id("org.gradle.test-retry") version "1.6.6"
 }
@@ -29,7 +29,7 @@ allprojects {
 val javaVersion = 25
 
 micronaut {
-    version("5.2.6")
+    version("5.2.11")
     runtime("netty")
     testRuntime("junit5")
     processing {
@@ -71,8 +71,8 @@ dependencies {
     implementation("org.jetbrains.kotlin:kotlin-reflect")
     implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk8")
     implementation("io.projectreactor:reactor-core")
-    implementation("dev.langchain4j:langchain4j-open-ai:1.23.0")
-    implementation("dev.langchain4j:langchain4j-http-client-jdk:1.23.0")
+    implementation("dev.langchain4j:langchain4j-open-ai:1.25.0")
+    implementation("dev.langchain4j:langchain4j-http-client-jdk:1.25.0")
 
     runtimeOnly("ch.qos.logback:logback-classic")
     runtimeOnly("org.flywaydb:flyway-database-postgresql")
@@ -80,11 +80,11 @@ dependencies {
     runtimeOnly("org.postgresql:postgresql")
 
     testImplementation(platform("org.junit:junit-bom:6.1.3"))
-    testImplementation("com.microsoft.playwright:playwright:1.65.0")
+    testImplementation("com.microsoft.playwright:playwright:1.66.1")
     testImplementation("io.micronaut:micronaut-http-client")
     testImplementation("io.micronaut.test:micronaut-test-junit5")
-    testImplementation("io.kotest:kotest-assertions-core-jvm:6.2.7")
-    testImplementation("io.kotest:kotest-assertions-json-jvm:6.2.7")
+    testImplementation("io.kotest:kotest-assertions-core-jvm:6.3.0")
+    testImplementation("io.kotest:kotest-assertions-json-jvm:6.3.0")
     testImplementation("org.junit.jupiter:junit-jupiter")
     testImplementation("org.testcontainers:testcontainers-junit-jupiter:2.0.5")
     testImplementation("org.testcontainers:testcontainers-postgresql:2.0.5")
@@ -183,7 +183,7 @@ tasks.withType<Test>().configureEach {
 
 jib {
     from {
-        image = "eclipse-temurin:25.0.5_8-jre@sha256:a640968ae55027b322cedd5f8228b01a84baff0b9e9360e47601c6a111ba1699"
+        image = "eclipse-temurin:25.0.5.1_2-jre@sha256:daac5882d913911e9e6a8636545b89fa774963a97a2f18f57825d288246ff15a"
     }
     to {
         image = "ghcr.io/orange-buffalo/renalo:${project.version}"
