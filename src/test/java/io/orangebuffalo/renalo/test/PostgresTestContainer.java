@@ -3,8 +3,8 @@ package io.orangebuffalo.renalo.test;
 import org.testcontainers.containers.PostgreSQLContainer;
 
 public final class PostgresTestContainer {
-    // PostgreSQL 18.7-bookworm; Testcontainers requires digest-only image references.
-    private static final PostgreSQLContainer<?> CONTAINER = new PostgreSQLContainer<>("postgres@sha256:ece55f7868da684e400f82f1030a050718adbdd65c23aa500c486f6e2950dc0f")
+    // PostgreSQL 19.0-bookworm; Testcontainers requires digest-only image references.
+    private static final PostgreSQLContainer<?> CONTAINER = new PostgreSQLContainer<>("postgres@sha256:4883da92f5782327992f60b6ce96c4f20040c73bad8486cf8c40f9ed4c0b578b")
             .withDatabaseName("renalo_test")
             .withUsername("renalo")
             .withPassword("renalo");
