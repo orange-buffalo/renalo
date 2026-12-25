@@ -1,0 +1,47 @@
+// --write-verification-metadata alone trusts everything, including plugin code.
+// Stop new components at graph resolution, before handing off the classpath.
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import groovy.json.JsonOutput
+
+class AgeGuard implements DependencyResolutionListener {
+    File state = new File(System.getenv("AGE_STATE"))
+    Set<String> checked = new File(state, "known").readLines().toSet()
+
+    void beforeResolve(ResolvableDependencies deps) {}
+
+    void verify(String path, List<String> args) {
+        def process = new ProcessBuilder(System.getenv("AGE_PYTHON"), "-B",
+                System.getenv("AGE_HANDLER"), *args).inheritIO().start()
+        if (process.waitFor() != 0) {
+            new File(state, "blocked").text = path
+            throw new GradleException("Dependency verification failed for ${path}")
+        }
+    }
+
+    synchronized void afterResolve(ResolvableDependencies deps) {
+        def ids = deps.resolutionResult.allComponents.collect { it.id }
+            .findAll { it instanceof ModuleComponentIdentifier }
+            .collect { "${it.group}:${it.module}:${it.version}".toString() }.toSet()
+        def fresh = ids - checked
+        if (!fresh.empty) {
+            verify(deps.path, fresh.toList())
+            checked.addAll(fresh)
+        }
+        // Gradle will execute build plugins even for `help`. Verify their actual
+        // classpath jars here, before the end-of-build metadata comparison.
+        if (deps.name == "classpath") {
+            def jars = deps.artifacts.artifacts.collect { artifact ->
+                def id = artifact.id.componentIdentifier
+                if (!(id instanceof ModuleComponentIdentifier)) {
+                    throw new GradleException("Unsupported classpath artifact: ${id}")
+                }
+                ["${id.group}:${id.module}:${id.version}", artifact.file.absolutePath]
+            }
+            new File(state, "classpath.json").text = JsonOutput.toJson(jars)
+            verify(deps.path, ["--classpath"])
+        }
+        new File(state, "resolved").append(ids.join("\n") + "\n")
+    }
+}
+
+gradle.addListener(new AgeGuard())

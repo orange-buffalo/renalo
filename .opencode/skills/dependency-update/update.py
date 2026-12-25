@@ -1,0 +1,352 @@
+"""Linux, Python 3.11+. Only `run` may publish or merge."""
+import argparse
+from collections import Counter
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import xml.etree.ElementTree as ET
+
+import bun
+import gh_client
+import gradle
+import investigate
+import pins
+import sources
+from github import PullRequest, fetch
+from registry import SECONDS, decide, parallel, require, starvation, utc
+
+POLICY = ".opencode/dependencies.json"
+SKILL = ".opencode/skills/dependency-update"
+
+
+def save(path, value):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    tmp.replace(path)
+
+
+def execute(args, cwd=None, **kwargs):
+    return subprocess.check_output(args, cwd=cwd, stderr=subprocess.PIPE,
+                                   text=True, timeout=180, **kwargs).strip()
+
+
+def git(*args, cwd=None):
+    return execute(["git", *args], cwd)
+
+
+@contextmanager
+def checkout(base):
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = Path(tmp).resolve() / "candidate"
+        git("worktree", "add", "--quiet", "--detach", str(tree), base)
+        try:
+            yield tree
+        finally:
+            git("worktree", "remove", "--force", str(tree))
+
+
+def builder(cache, folder):
+    def run(args, cwd, extra):
+        env = {k: os.environ[k] for k in ("PATH", "LANG", "JAVA_HOME", "TMPDIR",
+                                         "GRADLE_RO_DEP_CACHE") if k in os.environ}
+        env.update(HOME=str(cache), GRADLE_USER_HOME=str(cache / "gradle"),
+                   JAVA_TOOL_OPTIONS="-Duser.home=" + str(cache),
+                   BUN_INSTALL_CACHE_DIR=str(cache / "bun"), **extra)
+        if args[0] == "./gradlew":
+            gradle.seed_distribution(cwd, cache / "gradle")
+        with (folder / "build.log").open("a") as log:
+            subprocess.run(args, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
+                           check=True, timeout=3600)
+    return run
+
+
+def group(policy, key):
+    return next((set(g) for g in policy.get("groups", []) if key in g), {key})
+
+
+@contextmanager
+def adapter(report, path, label):
+    try:
+        yield
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, ET.ParseError):
+        # Keep raw specs, private registry URLs and credentials out of notifications.
+        sources.record(report, path, label + ": check configuration or extend adapter")
+        raise
+
+
+def plan_local(root, policy, report):
+    files = git("ls-files", "--cached", "--others", "--exclude-standard", "-z", cwd=root)
+    sources.inspect(root, set(files.split("\0")) - {"", SKILL + "/guard.gradle"}, policy, report)
+    items = []
+    for path in policy.get("bun", []):
+        with adapter(report, str(Path(path) / "package.json"), "Bun manifest or lock"):
+            items.extend(bun.scan(root, path))
+    if "gradle" in policy:
+        config = policy["gradle"]
+        with adapter(report, gradle.XML, "Gradle verification metadata"):
+            gradle.inventory(root / gradle.XML)
+        for path in config["files"]:
+            with adapter(report, path, "Gradle declarations"):
+                items.extend(gradle.scan(root, {"files": [path]}))
+        if config.get("wrapper"):
+            with adapter(report, gradle.WRAPPER, "Gradle wrapper"):
+                items.extend(gradle.scan(root, {"files": [], "wrapper": True}))
+    if "delivery" in policy:
+        with adapter(report, POLICY, "delivery workflows, tools or images"):
+            items.extend(pins.scan(root, policy["delivery"]))
+    return items
+
+
+def plan(root, policy, cutoff, history, report):
+    items = plan_local(root, policy, report)
+    require(not any(gap["source"] in ("Bun registry override", "registry configuration",
+                                      "additional Gradle repository", "unreadable or linked input")
+                    for gap in report.get("extensionsNeeded", [])), "unverified dependency source")
+    keys = {i["id"] for i in items}
+    require(items and len(items) == len(keys), "empty or duplicate dependency inventory")
+    require(policy.get("manual", {}).keys() <= keys, "missing manual dependency")
+    observations = history.with_name("action-refs.json")
+    refs = json.loads(observations.read_text()) if observations.exists() else {}
+    parallel(lambda i: decide(i, cutoff, policy, refs), items)
+    for item in items:
+        if item["status"] == "unknown":
+            report.setdefault("unknownSources", []).append(item["id"])
+    save(observations, refs)
+    previous = json.loads(history.read_text()) if history.exists() else {}
+    save(history, starvation(previous, items, policy.get("auditAfter", 3)))
+    seen = set()
+    for ids in policy.get("groups", []):
+        require(set(ids) <= keys and not seen.intersection(ids), "invalid alignment group")
+        seen.update(ids)
+        members = [i for i in items if i["id"] in ids]
+        if any(i["status"] not in ("ready", "current") for i in members) or len({
+                i.get("latest") for i in members}) != 1:
+            for i in members:
+                if i["status"] == "ready":
+                    i.update(status="audit", reason="alignment group blocked")
+    return items
+
+
+def resolve(root, active, policy, cutoff, folder, run):
+    files, graphs = set(), {}
+    batch = [i for i in active if i["kind"] in ("maven", "plugin", "micronaut", "wrapper")]
+    if batch:
+        touched, graphs["gradle"] = gradle.apply(root, batch, cutoff, folder / "age", run,
+                                                 policy["gradle"])
+        files.update(touched)
+    for path in policy.get("bun", []):
+        batch = [i for i in active if i["kind"] == "bun" and i["path"] == path]
+        if batch:
+            git("diff", "--exit-code", "HEAD", "--", *(str(Path(path) / name)
+                for name in ("package.json", "bun.lock", "biome.json")), cwd=root)
+            touched, graphs["bun:" + path] = bun.apply(root, batch, cutoff, run)
+            files.update(touched)
+    batch = [i for i in active if i["kind"] in pins.KINDS]
+    if batch:
+        # Jib pins can share a file with Gradle; apply after offset-based edits.
+        untouched = {path for i in batch for path in i["paths"]} - files
+        if untouched:
+            git("diff", "--exit-code", "HEAD", "--", *untouched, cwd=root)
+        files.update(pins.apply(root, batch, policy["delivery"], cutoff))
+        graphs["delivery"] = batch
+    save(folder / "graphs.json", graphs)
+    return files
+
+
+def stage(root, base, files):
+    require(git("rev-parse", "HEAD", cwd=root) == base, "worktree HEAD moved")
+    git("add", "--", *sorted(files), cwd=root)
+    changed = git("diff", "--cached", "--no-renames", "--name-only", "-z", cwd=root)
+    require(changed and set(changed.rstrip("\0").split("\0")) <= files, "unexpected staged changes")
+    git("diff", "--cached", "--check", cwd=root)
+    git("diff", "--exit-code", cwd=root)
+    require(not git("ls-files", "--others", "--exclude-standard", cwd=root), "unexpected files")
+    return git("write-tree", cwd=root)
+
+
+def selected(root, paths):
+    if not paths:
+        return set()
+    return set(git("ls-files", "-z", "--", *paths, cwd=root).rstrip("\0").split("\0")) - {""}
+
+
+def decision(root, folder, policy, active, fixed, allow_fix):
+    config = policy["investigator"]
+    editable = selected(root, config.get("editable")) if allow_fix else set()
+    result = investigate.diagnose(root, folder, config, active, fixed,
+                                  selected(root, config.get("sources")) | editable, editable)
+    save(folder / "decision.json", result)
+    require(result["action"] in ("fix", "exclude"), "investigation needs review")
+    require(result["id"] in {i["id"] for i in active}, "not an active dependency")
+    if result["action"] == "fix":
+        require(allow_fix and result["id"] not in fixed, "invalid or repeated fix")
+        investigate.apply_edits(root, result, editable)
+    return result
+
+
+def clean_base(base, sha):
+    require(git("branch", "--show-current") == base and git("rev-parse", "HEAD") == sha
+            and not git("status", "--porcelain"), "local base dirty or moved")
+
+
+def workflow(mode, policy, state, folder, report):
+    if mode == "inventory":
+        items = plan_local(Path.cwd(), policy, report)
+        save(folder / "inventory.json", items)
+        report["pins"] = len(items)
+        return "inventory"
+    gate, base = policy["gate"], policy["base"]
+    require(gate["type"] in ("github", "local"), "configure a build gate")
+    delivery = policy.get("delivery", {})
+    if (gate["type"] == "github" or delivery.get("workflows") or "gradle" in policy
+            or any(i["name"] in ("oven/bun", "eclipse-temurin") for i in delivery.get("images", []))):
+        gh_client.authenticate()
+    branch = "chore/deps-" + folder.name
+    pr = None
+    sha = git("rev-parse", "HEAD")
+    if mode == "run":
+        if gate["type"] == "github":
+            fetch(gate["repo"], base, execute)
+            sha = git("rev-parse", "FETCH_HEAD")
+            pr = PullRequest(gate["repo"], branch, base, sha, gate, execute)
+        else:
+            clean_base(base, sha)
+            require(gate["commands"], "empty local gate")
+    if mode != "scan":
+        require(Path(POLICY).is_file() and Path(SKILL, "update.py").is_file(),
+                "install the policy and runner first")
+        git("diff", "--exit-code", sha, "--", POLICY, SKILL)
+        git("ls-files", "--error-unmatch", "--", POLICY, SKILL + "/update.py")
+        require(not git("ls-files", "--others", "--exclude-standard", "--", POLICY, SKILL),
+                "install and commit the policy and runner first")
+    cutoff = time.time() - max(SECONDS, policy.get("cooldown", SECONDS))
+    report.update(base=sha, cutoff=utc(cutoff), exclusions={}, fixes=[], attempts=0)
+    if mode == "scan":
+        items = plan(Path.cwd(), policy, cutoff, state / "history.json", report)
+    else:
+        with checkout(sha) as tree:
+            items = plan(tree, policy, cutoff, state / "history.json", report)
+    save(folder / "plan.json", items)
+    report["counts"] = dict(Counter(i["status"] for i in items))
+    report["attention"] = [i["id"] for i in items if i["status"] in ("unknown", "audit")]
+    active = [i for i in items if i["status"] == "ready"]
+    if mode == "scan" or not active:
+        return "scanned" if mode == "scan" else "no-updates"
+    if pr:
+        existing = pr.check_open()
+        if existing:
+            report["pr"] = existing
+            raise ValueError("resolve existing dependency PR first")
+
+    previous, fixed = sha, {}
+    while active:
+        report["attempts"] += 1
+        attempt = folder / str(report["attempts"])
+        attempt.mkdir()
+        run = builder(state / "build-home", attempt)
+        with checkout(sha) as root:
+            report["active"] = [i["id"] for i in active]
+            save(folder / "summary.json", report)
+            try:
+                files = resolve(root, active, policy, cutoff, attempt, run)
+            except (ValueError, subprocess.CalledProcessError) as exc:
+                if mode != "run":
+                    raise
+                with (attempt / "build.log").open("a") as log:
+                    print(exc, file=log)
+                result = decision(root, attempt, policy, active, fixed, False)
+            else:
+                for fix in fixed.values():
+                    editable = selected(root, policy["investigator"]["editable"])
+                    files.update(investigate.apply_edits(root, fix, editable))
+                tree = stage(root, sha, files)
+                if mode == "verify":
+                    return "verified"
+                if pr:
+                    message = "chore: update dependencies" if previous == sha else "fix: adjust dependency batch"
+                    head = git("commit-tree", tree, "-p", previous, "-m", message)
+                    git("update-ref", "refs/heads/" + branch, head, "" if previous == sha else previous)
+                    body = "UTC cutoff: " + report["cutoff"] + "\n\n" + "\n".join(
+                        f"- `{i['id']}` {i['current']} → {i['latest']} ({i['published']})"
+                        + (f" `{i['identity']}`" if "identity" in i else "") for i in active)
+                    pr.publish(head, previous, body)
+                    previous = head
+                    report.update(pr=pr.url, head=head)
+                    save(folder / "summary.json", report)
+                    if pr.wait(head, attempt):
+                        report["merged"] = pr.merge(head)
+                        return "merged"
+                else:
+                    try:
+                        for command in gate["commands"]:
+                            require(isinstance(command, list) and command, "invalid command")
+                            run(command, root, {})
+                    except subprocess.CalledProcessError:
+                        pass
+                    else:
+                        require(stage(root, sha, files) == tree, "build changed inputs")
+                        head = git("commit-tree", tree, "-p", sha, "-m", "chore: update dependencies")
+                        git("branch", branch, head)
+                        clean_base(base, sha)
+                        git("merge", "--ff-only", head)
+                        report["merged"] = head
+                        return "merged"
+                result = decision(root, attempt, policy, active, fixed, True)
+            key = result["id"]
+            if result["action"] == "fix":
+                fixed[key] = result
+                report["fixes"].append(key)
+            else:
+                excluded = group(policy, key)
+                for i in active:
+                    if i["id"] in excluded:
+                        report["exclusions"][i["id"]] = result["reason"]
+                        fixed.pop(i["id"], None)
+                active = [i for i in active if i["id"] not in excluded]
+    report["active"] = []
+    if pr and pr.url:
+        pr.view(previous)
+        pr.gh("pr", "close", pr.url, "--comment", "All candidates excluded; see the updater report.")
+    return "excluded"
+
+
+def main():
+    os.environ.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["inventory", "scan", "verify", "run"])
+    mode = parser.parse_args().mode
+    os.umask(0o077)
+    require(Path(git("rev-parse", "--show-toplevel")) == Path.cwd(), "run from repository root")
+    state = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")) / "dependency-update"
+    state.mkdir(mode=0o700, exist_ok=True)
+    with (state / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        folder = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-", time.gmtime()), dir=state))
+        (state / "build-home").mkdir(exist_ok=True)
+        report = {"report": folder.name, "mode": mode}
+        try:
+            policy = json.loads(Path(POLICY).read_text())
+            report["status"] = workflow(mode, policy, state, folder, report)
+        except Exception as exc:
+            with (folder / "error.log").open("w") as log:
+                traceback.print_exc(file=log)
+                if isinstance(exc, subprocess.CalledProcessError):
+                    print(exc.stderr, file=log)
+            report.update(status="blocked", error=type(exc).__name__)
+        if report.get("extensionsNeeded") or report.get("unknownSources"):
+            report["notice"] = "Incomplete dependency coverage. Review reported sources and schedule adapter extensions."
+        save(folder / "summary.json", report)
+        brief = {k: v for k, v in report.items() if k != "active"}
+        print(json.dumps(brief))
+        return int(report["status"] == "blocked")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

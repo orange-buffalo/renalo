@@ -1,0 +1,50 @@
+{
+  "base": "main",
+  "cooldown": 259200,
+  "auditAfter": 3,
+  "bun": ["docs/user", "ui"],
+  "delivery": {
+    "workflows": [".github/workflows/build.yml"],
+    "actions": ["actions/checkout", "oven-sh/setup-bun", "actions/setup-java", "gradle/actions", "actions/upload-artifact", "docker/login-action"],
+    "java": 25,
+    "images": [
+      {"path": "build.gradle.kts", "name": "eclipse-temurin", "suffix": "-jre"},
+      {"path": "docs/user/Dockerfile", "name": "oven/bun"},
+      {"path": "docs/user/Dockerfile", "name": "caddy", "suffix": "-alpine"},
+      {"path": "src/test/java/io/orangebuffalo/renalo/test/PostgresTestContainer.java", "name": "postgres", "suffix": "-bookworm", "digestOnly": true},
+      {"path": "docs/user/src/content/docs/getting-started/installation.mdx", "name": "postgres", "suffix": "-alpine", "reviewMajor": true}
+    ]
+  },
+  "gradle": {
+    "files": ["build.gradle.kts", "settings.gradle.kts"],
+    "wrapper": true,
+    "tasks": ["build", "jibBuildTar"]
+  },
+  "manual": {
+    "bun:docs/user:typescript": "Keep docs on TypeScript 6 until astro check supports TypeScript 7."
+  },
+  "groups": [
+    ["tool:bun", "image:oven/bun"],
+    ["tool:java", "image:eclipse-temurin-jre"],
+    ["plugin:org.jetbrains.kotlin.jvm:org.jetbrains.kotlin.jvm.gradle.plugin", "plugin:org.jetbrains.kotlin.kapt:org.jetbrains.kotlin.kapt.gradle.plugin"],
+    ["maven:dev.langchain4j:langchain4j-open-ai", "maven:dev.langchain4j:langchain4j-http-client-jdk"],
+    ["maven:io.kotest:kotest-assertions-core-jvm", "maven:io.kotest:kotest-assertions-json-jvm"],
+    ["maven:org.testcontainers:testcontainers-junit-jupiter", "maven:org.testcontainers:testcontainers-postgresql"]
+  ],
+  "gate": {
+    "type": "github",
+    "repo": "orange-buffalo/renalo",
+    "required": ["Build/build"],
+    "timeout": 3600
+  },
+  "investigator": {
+    "sources": [".github/workflows/build.yml", "docs/user/Dockerfile", "src/test/java/**/PostgresTestContainer.java", "build.gradle.kts", "settings.gradle.kts", "ui/package.json", "docs/user/package.json", "src/main/**/*.kt", "src/test/**/*.kt", "ui/src/**/*.ts", "ui/src/**/*.tsx"],
+    "editable": [
+      "src/main/kotlin/io/orangebuffalo/renalo/ai/*.kt",
+      "src/main/kotlin/io/orangebuffalo/renalo/recurrence/*.kt",
+      "src/main/kotlin/io/orangebuffalo/renalo/tracking/*.kt",
+      "src/main/kotlin/io/orangebuffalo/renalo/settings/*.kt",
+      "src/main/kotlin/io/orangebuffalo/renalo/time/*.kt"
+    ]
+  }
+}

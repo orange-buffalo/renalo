@@ -1,0 +1,245 @@
+# Dependency runner
+
+## Onboard once
+
+Use Linux, Python 3.11+, Git with a commit identity, the project's pinned
+tools and a trusted checkout. Inventory direct pins and build inputs first.
+These adapters query public npm, Maven Central, the Gradle Plugin Portal,
+official Gradle endpoints, GitHub and Docker Hub. Only configure public projects using those
+sources. Check in `.opencode/dependencies.json` alongside the skill:
+
+```json
+{
+  "base": "main",
+  "cooldown": 259200,
+  "auditAfter": 3,
+  "bun": ["ui"],
+  "gradle": {
+    "files": ["build.gradle.kts", "settings.gradle.kts"],
+    "wrapper": true,
+    "tasks": ["build"]
+  },
+  "manual": {},
+  "groups": [],
+  "gate": {
+    "type": "github",
+    "repo": "owner/project",
+    "required": ["Build/build"],
+    "timeout": 3600
+  },
+  "investigator": {
+    "sources": ["build.gradle.kts", "ui/package.json", "src/main/**/*.kt"],
+    "editable": []
+  }
+}
+```
+
+- Omit unused adapters. Use `.` for a root Bun package. `manual` maps exact
+  `plan.json` IDs to hold reasons. `groups` contains disjoint lists of IDs
+  that must target the same version and be excluded together.
+- For GitHub, use the actual `workflow name/job name` values. Configure
+  `origin` for GitHub.com and authenticate `gh` with PR, check,
+  log, contents and merge access. Updating `.github/workflows` also requires
+  workflow write access on the **push** credential. Require up-to-date PR branches and the
+  expected checks in branch protection. The API pins the head at merge;
+  server rules close the race if the base changes after the last read.
+  Queues, unmet reviews, missing checks, an existing open updater PR or
+  changed refs stop automation. Resolve blocked PRs before the next run.
+- Require `gh auth status --active --hostname github.com` for **all modes**
+  using GitHub, including Gradle and delivery lookups. Authenticate with
+  `gh auth login` or provide `GH_TOKEN` to `gh` in the job environment.
+  A missing CLI, missing login or failed GitHub API call blocks the run.
+  Use `gh api` and `gh release download` only for GitHub metadata and assets.
+  Native Git fetch/push use the active `gh` credential from the first HTTPS
+  request to the configured repo. No anonymous fallback or saved Git config.
+  Do not pass credentials to builds. Runner-launched `./gradlew` commands
+  preseed the default wrapper cache via `gh` and verify the distribution SHA.
+- Without remote CI, use e.g.
+  `"gate":{"type":"local","commands":[["./gradlew","--dependency-verification","strict","build"]]}`.
+  Each argv array runs at the candidate root; include **all** project checks.
+  Use a dedicated clean checkout of the base. Success fast-forwards locally.
+- For failure investigation, put OpenCode V2 on PATH and set
+  `DEPENDENCY_UPDATE_MODEL` to an available `provider/model` ID and the
+  corresponding `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in the scheduler's
+  environment. An explicit `investigator.model` overrides the variable.
+  A missing model stops diagnosis. Green runs need neither. Investigation runs
+  standalone with a disposable home. `sources` and `editable` are Git
+  pathspecs for tracked text only. The investigator sees selected files,
+  update IDs and a redacted log tail (up to 96 KB); use only material suitable
+  for the provider. `editable: []` means exclusion or stop only. Allow only
+  narrow, non-sensitive production source paths for single-identifier import
+  and method renames. Syntax checks cannot prove behavior; CI must cover it.
+
+## Baselines and coverage
+
+- Bun: commit `bun.lock` v1 with SHA-512 public registry rows per independent
+  package. Numeric exact, caret and tilde direct specs in dependencies,
+  devDependencies and optionalDependencies are supported. Use
+  `minimumReleaseAge = 259200` under `[install]` after bootstrap. The runner
+  also sets the age on lock-only resolution, disables scripts and validates
+  actual new versions and integrity against npm, including transitive rows.
+  Use frozen installs in CI.
+- Gradle: pin the official `-bin.zip` distribution with `distributionSha256Sum`.
+  For the initial **reviewed** graph only, run
+  `./gradlew --no-configuration-cache --refresh-dependencies --write-verification-metadata sha256 help`
+  and inspect `gradle/verification-metadata.xml` against trusted versions and
+  hashes. This command records received bytes; it does not establish trust
+  or retroactively verify release dates. Commit the reviewed baseline after
+  a strict build. Never regenerate it to dismiss a verification failure.
+  Keep Gradle's default strict verification enabled on every build.
+- The Gradle adapter recognizes literal Kotlin DSL `id("…") version "…"`,
+  `implementation("g:a:v")`-style pins, `platform`, Micronaut `version`
+  and wrapper updates. It compares the native verification inventory across
+  resolvable configurations, including settings/build plugins, BOM-managed
+  modules, test/runtime and compiler dependencies. A resolution listener
+  checks new component POMs and plugin classpath JARs before use. Each new
+  artifact (including metadata) needs an HTTPS repository `Last-Modified`
+  date at or before the fixed cutoff. This is repository evidence, not a
+  signed publication date. Wrapper checks use the official release and
+  distribution/JAR checksums. The strict task dry run checks configuration;
+  actual task execution is the build gate. Task-only resolutions missing
+  from the inventory must fail strict verification.
+- Compare `plan.json` with the real inventory at onboarding and after build
+  changes. Recognizers are intentionally narrow. Version catalogs, computed
+  pins, nonnumeric stable schemes, private registries and workspaces need
+  separate coverage. External downloads
+  outside Gradle/Bun resolution aren't in these graphs. Track them manually
+  until supported. No independent churn of transitive versions.
+
+## Actions, Linux x64 tools and Docker Hub
+
+Add `delivery` to the policy, e.g.:
+
+```json
+{
+  "delivery": {
+    "workflows": [".github/workflows/build.yml"],
+    "actions": ["actions/checkout", "actions/setup-java", "oven-sh/setup-bun"],
+    "java": 25,
+    "images": [
+      {"path":"Dockerfile", "name":"oven/bun"},
+      {"path":"build.gradle.kts", "name":"eclipse-temurin", "suffix":"-jre"},
+      {"path":"compose.yml", "name":"postgres", "suffix":"-alpine", "reviewMajor":true}
+    ]
+  },
+  "groups": [["tool:bun", "image:oven/bun"], ["tool:java", "image:eclipse-temurin-jre"]]
+}
+```
+
+- List every workflow and allowlist the public `owner/repo` of every `uses:`
+  (subpaths supported). Exact `@vX.Y.Z` or `@<40 hex> # vX.Y.Z` only. The
+  highest stable numeric GitHub release must cool. Resolve annotated tags
+  to commits. For non-immutable releases, **also** require the same tag/SHA
+  observed across a full cooldown. Keep `action-refs.json` between runs.
+  This catches observed moves, not moves between scans. A pinned SHA that
+  changes at the same version requires investigation. Eligible updates and
+  tag conversions always write the full SHA. GitHub API quota failures block.
+- Tool steps assume hosted x64 Ubuntu with AVX2, six-space `- uses:` lines,
+  double-quoted `bun-version` and `java-version`, `distribution: temurin` or
+  the runner's `jdkfile` block. Take the latest stable Temurin patch/build
+  within the declared Java language line (including security releases with
+  four components). Check npm's maximum Bun against the GitHub release.
+  Cool the later of publication and exact uploaded asset update, and verify
+  the SHA-256 at CI download. Generated steps use `gh release download` with
+  step-scoped `GH_TOKEN: ${{ github.token }}`. `setup-bun` reuses the verified preinstall;
+  `setup-java` consumes the verified archive. Check these assumptions when
+  migrating setup actions. The runner host still supplies its own build tools.
+- Images require one literal `name:tag@sha256:…` per selector. Keep the
+  specified variant. Use full numeric tags (three components, two for
+  PostgreSQL), or Temurin's `_build` format. For Testcontainers PostgreSQL
+  set `digestOnly:true` and keep a `// PostgreSQL 18.7-bookworm;` marker.
+  For Bun and Temurin require the matching tool release tag, otherwise
+  enumerate Docker Hub tag pages. Use the exact manifest digest and
+  `tag_last_pushed`, including same-tag rebuilds. `reviewMajor:true` flags
+  untested migrations without falling back. Group related runtime/tool pins.
+- Review new workflows, nested actions, Dockerfile stages, image platforms,
+  installer behavior, runner OS and build-time downloads separately. These
+  checks cover configured direct pins, not the internals of actions or images.
+
+## Operation
+
+The runner is self-contained. Keep this directory tracked together with
+the project policy and baselines. Run from the repository root:
+
+```sh
+python3 -B .opencode/skills/dependency-update/test_update.py
+python3 -B .opencode/skills/dependency-update/update.py inventory
+python3 -B .opencode/skills/dependency-update/update.py scan
+# After committing runner, policy and baselines:
+python3 -B .opencode/skills/dependency-update/update.py verify
+```
+
+`inventory` lists configured pins in `inventory.json` and checks coverage
+offline. `scan` checks live eligibility in the current checkout. Both include
+tracked and non-ignored untracked files. `verify` resolves in a temporary
+worktree at HEAD, without CI, model calls, commits or pushes. Both update
+local evidence. Schedule the following command only after review, setting
+the working directory, PATH, Git/gh identity and credentials in the job:
+
+```sh
+python3 -B .opencode/skills/dependency-update/update.py run
+```
+
+Send stdout to the scheduler's notification channel **even on success**.
+When `notice` appears, schedule a coverage review:
+
+- `extensionsNeeded` identifies files, source types and line numbers where
+  available. Configure missing inputs or extend the adapter for those sources.
+  Unsupported configured pins, detected registry overrides and unreadable
+  inputs block live planning. Other hints are advisory; a green merge covers
+  only the configured updates.
+- `unknownSources` lists pins with missing or ambiguous evidence. Check
+  `plan.json` for transient lookup failures before planning an extension.
+- Discovery uses filename and text patterns, not full build execution. It
+  cannot reliably discover arbitrary programs, generated pins or downloads
+  internal to third-party tools. Report additional gaps found manually.
+
+A small model can invoke the same skill and relay the JSON; no model is required
+for green runs. Use a restricted worker with disposable or project-private
+HOME and caches, no production secrets, and isolated builds. Candidate code
+can execute during Gradle resolution; environment filtering and worktrees
+are not a security sandbox.
+
+`run` starts at fetched GitHub base or the clean local base. It fixes the
+cutoff once (minimum 72 hours). The maximum stable numeric direct version
+at lookup must qualify, even across majors. No older direct fallback.
+Transitives follow the resolver but every addition must qualify. After
+three distinct observed cooling releases by default, `attention` flags a
+manual audit until eligible or current. Consecutive polls don't inflate
+the count. To keep a package on manual review, add its ID to `manual`.
+
+Every failed build gets a fresh diagnosis. At most one fix per active ID;
+otherwise exclude the attributed ID/group for this run and replay remaining
+changes from base. Resolution failures permit exclusion only. An uncertain
+diagnosis, invalid response or infrastructure error stops the run. A failed
+check never counts as success. GitHub retries append commits to one PR;
+an empty batch closes it. Only a green candidate can merge.
+
+Private state lives in `$(git rev-parse --git-common-dir)/dependency-update/`
+with one writer across worktrees. `report` is the subdirectory name.
+Keep `history.json`; each run has a plan,
+summary and numbered attempts with graph evidence, logs and decisions as
+available. Inspect `error.log` on blocked runs. Expire old reports, merged
+branches and build caches per local retention policy. Do not commit logs.
+
+## Adding another ecosystem
+
+1. Document supported registries, stable ordering, exact identity, supported
+   pins and lock format. Define version/time sources separately. Never use
+   an arbitrary tag, build date, commit author date or first observation as
+   release evidence. Defer unknowns. Never send private names to public APIs.
+2. Add detection in `sources.py`, including warnings for unsupported forms.
+   Implement a `scan` adapter yielding unique IDs, current locked versions
+   and precise edit locations. Register it in `update.plan_local` and
+   add release discovery in `registry.py`. Replace numeric comparison for other version
+   schemes. Keep alignment, cooldown and audit decisions in the runner.
+3. Register `apply` in `update.resolve` (route explicitly, don't let a new
+   kind fall into Gradle). Resolve in isolation without scripts where possible.
+   Diff the full frozen graph including tooling, optional and platform
+   variants. Reject mutable or changed identities, missing/young evidence,
+   unexpected direct changes and non-reproducible sources. Return exact owned
+   paths and evidence; enforce frozen/strict installs in the real gate.
+4. Test highest-too-young with an older eligible release, inclusive cutoff,
+   missing timestamps, tampered bytes, hidden transitives, incompatible groups,
+   replay after exclusion and real clean builds. Compare against native tooling.
+   Keep project policy separate. Report unsupported inputs until validated.
