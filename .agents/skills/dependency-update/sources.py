@@ -30,8 +30,10 @@ MANIFESTS = {
     "unrecognized lockfile": "*.lock *.lockfile *.lock.json *-lock.*",
 }
 INSTALL = re.compile(r"\b(?:curl|wget|bunx|npx|gh release download|docker (?:pull|run)|"
-                     r"(?:apt(?:-get)?|dnf|yum|pip3?|uv pip|npm|pnpm|yarn|bun|go|cargo) "
-                     r"(?:install|add|i|get)|apk add)\b")
+                      r"(?:apt(?:-get)?|dnf|yum|pip3?|uv pip|npm|pnpm|yarn|bun|go|cargo) "
+                      r"(?:install|add|i|get)|apk add)\b")
+RUNNER = re.compile(r"ubuntu-\d{2}\.\d{2}(?:-arm)?|windows-\d{4}(?:-arm|-vs\d{4})?"
+                    r"|macos-\d{2}(?:-intel|-large|-xlarge)?")
 
 
 def record(report, path, source, line=None):
@@ -119,8 +121,17 @@ def inspect(root, files, policy, report):
                 tool = re.match(r"([\w-]+)-version:", line)
                 if tool and not (tool[1] in ("java", "bun") and f"/setup-{tool[1]}@" in text):
                     gap("workflow toolchain")
-                if line.startswith("runs-on:") and "-latest" in line:
-                    gap("floating CI runner")
+                selector = re.match(r"""(?:runs-on|'runs-on'|"runs-on")\s*:\s*(.*)""", line)
+                if selector:
+                    value = re.split(r"\s+#", selector[1], maxsplit=1)[0]
+                    literal = re.fullmatch(r"""(['"]?)([\w.-]+)\1""", value)
+                    if literal and RUNNER.fullmatch(literal[2]):
+                        report.setdefault("runnerLabels", []).append(
+                            dict(path=path, line=number, label=literal[2]))
+                    elif "-latest" in value:
+                        gap("floating CI runner")
+                    elif not literal or literal[2] != "self-hosted":
+                        gap("unrecognized CI runner selector")
             if name == "gradle.properties" and re.match(r"org\.gradle\.java\.installations\.auto-download\s*=\s*true", line):
                 gap("automatic JDK provisioning")
             if name == "bunfig.toml" and re.search(r"\b(?:registry|scopes)\b", line):

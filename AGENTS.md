@@ -11,6 +11,7 @@
 ## Git
 
 - Dependency maintenance requires authenticated `gh` for all GitHub access, including release metadata, downloads and Git credentials. Never fall back to anonymous GitHub requests.
+- Pin GitHub-hosted CI to a versioned Ubuntu x64 label. Review OS migrations separately and verify Playwright, Docker and Testcontainers on the target runner.
 - Use `dependency-update` for scheduled maintenance and manual dependency changes. Its automated `run` owns dependency commits, retries and guarded PR merges. Keep project-specific pins, Actions, toolchains and images in `.agents/dependencies.json`. Keep Java on 25 and review PostgreSQL major migrations in the installation guide manually. Use the highest stable release only after 72 hours, with no fallback. Keep Gradle strict verification metadata in sync with the verified graph.
 - When a commit is requested, use a Conventional Commit message, for example `feat: add user management table` or `fix: correct auth bootstrap loading state`.
 - When the user requests changes, then provides feedback, commit the already-completed changes before starting the feedback changes unless the user explicitly says not to. Default flow: user requests work, agent implements it, user provides feedback, agent commits completed work, then agent addresses the feedback.

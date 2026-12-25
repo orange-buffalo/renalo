@@ -149,6 +149,33 @@ Only `.sdkmanrc` changes for the JDK. The SDKMAN installer itself is a
 separate unpinned download. Local runner builds require the selected JDK
 already installed, including the new candidate for a local post-update gate.
 
+## GitHub-hosted runners
+
+Pin the OS line, e.g. `runs-on: ubuntu-26.04`, not `ubuntu-latest`.
+GitHub refreshes software within each line, typically weekly. Standard
+hosted labels cannot freeze an image build or guarantee its age. Keep
+critical tools separately pinned. Review the supported labels and
+retirement announcements with authenticated GitHub CLI:
+
+```sh
+gh api -H 'Accept: application/vnd.github.raw+json' repos/actions/runner-images/contents/README.md
+gh issue list --repo actions/runner-images --label Announcement --state open
+gh run view <successful-run-id> --job <job-id> --log
+```
+
+For new workflows select a compatible GA line. To replace a floating alias,
+match the job's **Set up job → Runner Image → Image** and architecture.
+Check for mixed results during a rollout. Preserve intentional matrices,
+self-hosted selectors and project overrides. If the line is retiring or a
+different line is needed, review the migration separately. Check system
+dependencies, preinstalled tools, containers and browser support, then run
+the affected jobs on the target before merging.
+
+Inventory lists literal versioned labels under `runnerLabels` by path and
+line for manual review, outside the automatic package updates. It flags
+floating and unrecognized selectors for inspection. Review matrix values
+and reusable workflows directly; the scanner does not evaluate workflow YAML.
+
 ## Actions, Linux x64 tools and Docker Hub
 
 Add `delivery` to the policy, e.g.:

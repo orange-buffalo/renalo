@@ -293,6 +293,32 @@ class Workflow(unittest.TestCase):
         self.assertEqual(result["status"], "inventory")
         self.assertEqual(self.inventory("scan")["status"], "blocked")
 
+    def test_runner_inventory_separates_os_lines_from_aliases_and_expressions(self):
+        path = ".github/workflows/ci.yml"
+        Path(path).parent.mkdir(parents=True)
+        Path(path).write_text("""jobs:
+  build:
+    runs-on: "ubuntu-26.04" # formerly ubuntu-latest
+  test:
+    runs-on: 'macos-latest-large'
+  cross:
+    runs-on: ${{ matrix.private_label }}
+  arm:
+    runs-on: ubuntu-24.04-arm
+  internal:
+    runs-on: self-hosted
+""")
+        self.policy["delivery"] = dict(workflows=[path])
+        update.save(Path(update.POLICY), self.policy)
+        result = self.inventory()
+        self.assertEqual(result["runnerLabels"], [
+            dict(path=path, line=3, label="ubuntu-26.04"),
+            dict(path=path, line=9, label="ubuntu-24.04-arm")])
+        self.assertEqual(result["extensionsNeeded"], [
+            dict(path=path, line=5, source="floating CI runner"),
+            dict(path=path, line=7, source="unrecognized CI runner selector")])
+        self.assertNotIn("private_label", json.dumps(result))
+
     def test_new_stage_in_configured_dockerfile_visible_on_no_updates(self):
         image = "base:1.0.0@sha256:" + "a" * 64
         Path("Dockerfile").write_text(f"FROM {image} AS build\nFROM build\nFROM extra:2\n")
