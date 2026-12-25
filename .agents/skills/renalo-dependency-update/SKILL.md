@@ -1,13 +1,20 @@
 ---
 name: renalo-dependency-update
 description: >
-  Updates all Renalo build, backend, frontend, documentation, container, and
-  CI dependencies, fixes compatibility issues, creates a pull request, waits
-  for CI, squash-merges green updates, and gates CI remediation on user review.
+  Comprehensive manual Renalo dependency audit and upgrade including CI pins,
+  containers and compatibility migrations beyond the scheduled runner.
 compatibility: "requires: gh CLI, git, Java 25, Bun 1.3+, Gradle wrapper, repository write access"
 ---
 
 # Renalo Dependency Update Skill
+
+For scheduled or explicitly automated maintenance use only
+`.opencode/skills/dependency-update/SKILL.md`. The scripted lane covers Gradle,
+plugins, wrapper, JVM dependencies, UI and documentation Bun locks, including
+transitives. It may commit bounded mechanical fixes and exclude incompatible
+updates automatically. Its policy is `.opencode/dependencies.json`. Keep
+documentation on TypeScript 6. The manual procedure below covers the remaining
+surfaces and larger migrations; use it separately from scheduled runs.
 
 Use this skill when the user asks to update, upgrade, refresh, or audit all dependencies in Renalo. This is an end-to-end workflow: discover stable releases, update every dependency surface, make compatibility fixes, verify the repository, publish a pull request, wait for CI, squash-merge when CI passes, and investigate failures without pushing remediation until the user reviews it.
 
@@ -17,7 +24,7 @@ Do not use this skill for a request limited to one named dependency.
 
 - Preserve unrelated user changes. Start from a clean worktree; if it is not clean, stop and ask how to proceed.
 - Never push directly to `main`, use destructive Git commands, use plain `--force`, or commit secrets.
-- Select the newest stable version released at least three days (72 hours) before the update run's fixed UTC cutoff time. If the latest release is too new, inspect earlier versions and select the newest eligible upgrade; do not skip the dependency merely because its latest release is cooling off. Do not adopt snapshots, milestones, release candidates, betas, or alphas unless the repository already uses a prerelease for that dependency or the user explicitly requests it; the same cooling-off period still applies.
+- Select the highest stable version first, across majors. Defer the whole direct update if it is less than 72 hours old, incompatible or its age is unknown. Never substitute an older version or a prerelease.
 - Update direct dependencies, build plugins and tools, lockfiles, container base images, and pinned GitHub Actions. Do not intentionally rewrite transitive lockfile versions back to older releases.
 - Read release notes and migration guides for major upgrades and for any upgrade that fails compilation or tests.
 - Compatibility work must preserve existing behavior unless the dependency explicitly removed it and the user approves a behavioral change.
@@ -67,7 +74,7 @@ Record the update run's start time in UTC and use that time minus 72 hours as a 
 Use multiple sources rather than trusting one report:
 
 ```bash
-./gradlew --no-configuration-cache dependencyUpdates --console=plain
+python3 -B .opencode/skills/dependency-update/update.py scan
 (cd ui && bun outdated)
 (cd docs/user && bun outdated)
 ```
@@ -83,13 +90,13 @@ Also check:
 
 The Gradle report can miss newer framework BOMs or plugins and can suggest unstable versions. Independently verify its output. A managed dependency with no version is updated through the Micronaut platform; do not add unnecessary explicit versions.
 
-For every dependency surface, enumerate release history in descending version order until the newest stable version published on or before the cutoff is found. Use authoritative per-version publication timestamps (package registry metadata, Maven Central publication records, Gradle release history, or official GitHub releases), not a mutable tag's current timestamp or an image build timestamp. For container tags and action major aliases, verify the actual release/digest/commit they resolve to. If publication time cannot be verified, do not assume the release is old enough: investigate earlier candidates and report any unresolved age evidence.
+Use exact release evidence (registry, Maven repository artifact timestamps, Gradle or official GitHub releases). Verify actual image digests and action commits. Mutable tags, build timestamps and commit dates alone do not prove publication age.
 
-Record the current version, selected eligible version, publication timestamp and source, and any newer releases excluded by the cutoff. For example, if `2.4.0` is one day old and `2.3.0` is five days old, upgrade `2.2.0` to `2.3.0` rather than retaining `2.2.0`. Retain the current version only when no eligible newer version exists; do not downgrade an already-installed version solely because it is within the cooling-off period.
+Record current, highest stable, publication time, source and decision. If `2.4.0` is one day old and `2.3.0` is five days old, retain `2.2.0`. Never downgrade to enforce age.
 
 ## 4. Apply All Updates
 
-Update Gradle and JVM versions to the selected age-eligible releases, then regenerate the wrapper when needed:
+Use the runner's Gradle adapter for the selected changes. Review the SHA-256 verification delta, including new POM, module, plugin, runtime and test artifacts. Use `gradle.delta` against the original baseline and fixed cutoff for manual graph changes. Do not accept blindly regenerated metadata or turn off verification. Pin the official distribution and wrapper JAR checksums when regenerating the wrapper:
 
 ```bash
 ./gradlew wrapper --gradle-version <selected-age-eligible-gradle>
@@ -102,11 +109,11 @@ Update both Bun projects' manifests to their selected age-eligible versions, pre
 (cd docs/user && bun install)
 ```
 
-Do not use an unrestricted `bun update --latest`: it can select releases still cooling off. Use package-manager release-age filtering when supported by the installed version, configured to honor the fixed cutoff, or constrain resolution explicitly. Verify newly resolved lockfile versions against the cutoff, including transitive upgrades; do not accept a too-new version just because a manifest range allows it. If an eligible direct upgrade requires a too-new transitive version, try an earlier eligible direct version rather than installing the too-new dependency. Do not downgrade existing lockfile entries solely to enforce age.
+Use `--lockfile-only --ignore-scripts --minimum-release-age=<elapsed-seconds-since-cutoff>` on both installs above. Check every new lock entry with `bun.delta` before frozen installation. Defer a direct update that requires an uncooled transitive version.
 
 Update container tags and GitHub Actions to the selected age-eligible releases. A mutable alias must not resolve to a release newer than the cutoff; select a specific eligible version or immutable digest/commit when necessary. Keep version ranges and exact pins consistent with each manifest's existing policy unless age-safe resolution requires a tighter constraint; document any such change.
 
-Run the dependency reports again. Investigate every remaining reported update and document why any version is intentionally retained, including newer releases still cooling off and their publication timestamps. Confirm that every dependency is at its newest eligible upgrade, not necessarily the registry's latest version. Do not declare completion while an unexplained direct dependency update remains.
+Rerun the reports. Account for every retained direct version, including cooling releases, missing dates, compatibility holds and grouped updates.
 
 ## 5. Compatibility And Verification
 

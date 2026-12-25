@@ -1,0 +1,214 @@
+"""Offline behavioral checks. All Git writes go to disposable repositories."""
+from contextlib import chdir
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import bun
+import github
+import gradle
+import investigate
+import registry
+import update
+
+
+class Gates(unittest.TestCase):
+    def test_highest_stable_only(self):
+        metadata = {
+            "versions": {v: {} for v in ["1.1.0", "1.9.0", "1.10.0", "2.0.0-rc.1"]},
+            "time": {"1.9.0": registry.utc(10), "1.10.0": registry.utc(100)},
+        }
+        item = dict(kind="bun", id="bun:.:lib", name="lib", current="1.1.0")
+        self.addCleanup(registry.npm.cache_clear)
+        with patch.object(registry, "request", return_value=json.dumps(metadata)):
+            self.assertEqual(registry.decide(item, 99, {})["status"], "cooling")
+            self.assertEqual(item["latest"], "1.10.0")
+            self.assertEqual(registry.decide(item, 100, {})["status"], "ready")
+            self.assertEqual(registry.decide(item, 100, {"manual": {item["id"]: "cap"}})["status"], "audit")
+        del metadata["time"]["1.10.0"]
+        registry.npm.cache_clear()
+        with patch.object(registry, "request", return_value=json.dumps(metadata)):
+            self.assertEqual(registry.decide(item, 100, {})["status"], "unknown")
+
+    def test_audit_after_distinct_misses(self):
+        history = {}
+        for version in ["1", "1", "2", "3"]:
+            item = dict(id="lib", latest=version, status="cooling")
+            history = registry.starvation(history, [item], 3)
+            self.assertEqual(item["status"], "audit" if version == "3" else "cooling")
+        self.assertFalse(registry.starvation(history, [dict(id="lib", status="ready")], 3))
+
+    def test_transitive_age_and_immutable_bytes(self):
+        key = ("g:n:2", "n-2.jar")
+        with self.assertRaisesRegex(ValueError, "hash changed"):
+            gradle.delta({key: "a"}, {key: "b"}, 100)
+        with self.assertRaisesRegex(ValueError, "changed integrity"):
+            bun.delta({"lib": ("lib", "2", "old")}, {"other/lib": ("lib", "2", "new")}, 100)
+        row = {"published": registry.utc(101)}
+        with patch.object(gradle, "artifact_date", return_value=row), \
+                patch.object(bun, "npm_evidence", return_value=row):
+            with self.assertRaisesRegex(ValueError, "cooling"):
+                gradle.delta({("g:n:2", "n-2.pom"): "a"}, {key: "b"}, 100)
+            with self.assertRaisesRegex(ValueError, "cooling"):
+                bun.delta({}, {"parent/leaf": ("leaf", "2", "h")}, 100)
+
+    def test_unsafe_edit(self):
+        for before, after in [("return true", "return false"), ("api.go()", "api.go(1)"),
+                              ('"a.old()"', '"a.next()"'), ("a.b()", "a.c()\nrun()")]:
+            with self.assertRaises(ValueError):
+                investigate.replacement(before, after)
+
+    def test_ci_checks(self):
+        required = ["Build/build"]
+        job = dict(__typename="CheckRun", workflowName="Build", name="build",
+                   status="COMPLETED", conclusion="SUCCESS")
+        for checks in ([], [dict(job, name="other")], [job, dict(job, status="QUEUED")]):
+            self.assertIsNone(github.verdict(dict(statusCheckRollup=checks), required))
+        with self.assertRaises(ValueError):
+            github.verdict(dict(statusCheckRollup=[dict(job, conclusion="SKIPPED")]), required)
+
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.enterContext(chdir(self.root))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root), GIT_CONFIG_NOSYSTEM="1"))
+        update.git("init", "-q", "-b", "main")
+        update.git("config", "user.name", "Smoke")
+        update.git("config", "user.email", "smoke@example.org")
+        self.policy = dict(base="main", gate=dict(type="local", commands=[[sys.executable, "gate.py"]]),
+                           groups=[["B", "C"]], investigator={"editable": ["src.kt"]})
+        Path(update.SKILL).mkdir(parents=True)
+        Path(update.SKILL, "update.py").touch()
+        update.save(Path(update.POLICY), self.policy)
+        Path("src.kt").write_text("lib.old()\n")
+        Path("manifest").write_text("baseline")
+        Path("gate.py").write_text(
+            'from pathlib import Path\nassert Path("src.kt").read_text() == "lib.new()\\n"\n'
+            'assert Path("manifest").read_text() == "A"\n')
+        update.git("add", ".")
+        update.git("commit", "-qm", "baseline")
+        self.base = update.git("rev-parse", "HEAD")
+        self.folder = self.root / ".git" / "trial"
+        self.folder.mkdir()
+        self.report = {}
+        items = [dict(id=k, current="1", latest="2", published="past", status="ready") for k in "ABC"]
+        self.enterContext(patch.object(update, "plan", return_value=items))
+
+        def resolve(root, active, *args):
+            self.assertEqual((root / "src.kt").read_text(), "lib.old()\n")
+            (root / "manifest").write_text("".join(i["id"] for i in active))
+            return {"manifest"}
+
+        self.enterContext(patch.object(update, "resolve", side_effect=resolve))
+
+    def perform(self, responses):
+        with patch.object(investigate, "diagnose", side_effect=responses):
+            return update.workflow("run", self.policy, self.folder.parent, self.folder, self.report)
+
+    def test_fix_exclude_rebuild_and_fast_forward(self):
+        edit = dict(path="src.kt", before="lib.old()", after="lib.new()")
+        self.assertEqual("merged", self.perform([
+            dict(action="fix", id="A", reason="rename", edits=[edit]),
+            dict(action="exclude", id="C", reason="major migration")]))
+        self.assertEqual(self.report["attempts"], 3)
+        self.assertEqual(set(self.report["exclusions"]), {"B", "C"})
+        self.assertEqual(update.git("rev-parse", "HEAD^"), self.base)
+        self.assertEqual(Path("manifest").read_text(), "A")
+        self.assertEqual(Path("src.kt").read_text(), "lib.new()\n")
+        self.assertFalse(update.git("status", "--porcelain"))
+
+    def test_all_excluded(self):
+        self.assertEqual("excluded", self.perform([
+            dict(action="exclude", id=k, reason="migration") for k in "AB"]))
+        self.assertEqual(update.git("rev-parse", "HEAD"), self.base)
+        self.assertEqual(update.git("worktree", "list").count("\n"), 0)
+
+    def test_unattributed_failure_stops(self):
+        with self.assertRaisesRegex(ValueError, "needs review"):
+            self.perform([dict(action="stop", reason="infrastructure")])
+        self.assertEqual(update.git("rev-parse", "HEAD"), self.base)
+
+    def test_github_retries_append_to_same_branch(self):
+        # Exercise real fetch, commit-tree and push against a disposable bare origin.
+        origin = self.root / ".git/origin.git"
+        update.git("init", "--bare", str(origin))
+        update.git("remote", "add", "origin", str(origin))
+        update.git("push", "origin", "main")
+        self.policy["gate"] = dict(type="github", repo="test/example", required=["Build/build"])
+        heads = []
+
+        class LocalPR:
+            url = "synthetic"
+
+            def __init__(self, repo, branch, *args):
+                self.branch = branch
+
+            def check_open(self):
+                return None
+
+            def publish(self, head, previous, body):
+                update.git("push", "origin", f"{head}:refs/heads/{self.branch}")
+                heads.append(head)
+
+            def wait(self, head, folder):
+                return len(heads) == 2
+
+            def merge(self, head):
+                return head
+
+        with patch.object(update, "PullRequest", LocalPR):
+            self.assertEqual("merged", self.perform([
+                dict(action="exclude", id="B", reason="incompatible")]))
+        self.assertEqual(len(heads), 2)
+        self.assertEqual(update.git("rev-parse", heads[1] + "^"), heads[0])
+        self.assertEqual(update.git("show", heads[0] + ":manifest"), "ABC")
+        self.assertEqual(update.git("show", heads[1] + ":manifest"), "A")
+        self.assertEqual(update.git("rev-parse", "HEAD"), self.base)
+
+    def test_pull_request(self):
+        repo = "sample/project"
+        branch = "chore/deps-test"
+        url = "https://github.com/" + repo
+        job = dict(__typename="CheckRun", workflowName="Build", name="build",
+                   status="COMPLETED", conclusion="FAILURE", detailsUrl=url + "/actions/runs/7/job/1")
+        view = dict(headRefName=branch, headRefOid="head", baseRefName="main", baseRefOid=self.base,
+                    isCrossRepository=False, isDraft=False, state="OPEN", statusCheckRollup=[job],
+                    reviewDecision="", mergeStateStatus="CLEAN", number=9)
+        merged = []
+
+        def remote(args):
+            if args[:3] == ["git", "remote", "get-url"]:
+                return url
+            if args[:3] == ["gh", "pr", "view"]:
+                return json.dumps(view)
+            if args[:3] == ["gh", "run", "view"]:
+                return "compiler error"
+            if args[:3] == ["gh", "api", "--method"]:
+                self.assertIn("sha=head", args)
+                merged.append(args)
+                return json.dumps(dict(merged=True, sha="squashed"))
+            self.assertEqual(args[-1], "repos/sample/project/actions/runs/7")
+            return json.dumps(dict(event="pull_request", head_sha="head"))
+
+        pr = github.PullRequest(repo, branch, "main", self.base, dict(required=["Build/build"]), remote)
+        pr.url = url + "/pull/9"
+        self.assertFalse(pr.wait("head", self.folder))
+        self.assertIn("compiler error", (self.folder / "build.log").read_text())
+        job["conclusion"] = "SUCCESS"
+        for field, value in [("baseRefOid", "other"), ("headRefOid", "other"),
+                             ("reviewDecision", "CHANGES_REQUESTED"), ("mergeStateStatus", "BLOCKED")]:
+            with patch.dict(view, {field: value}), self.assertRaises(ValueError):
+                pr.merge("head")
+        self.assertFalse(merged)
+        self.assertEqual(pr.merge("head"), "squashed")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,154 @@
+"""Kotlin DSL literal pins, Gradle's native strict SHA-256 inventory and age gate."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+from registry import artifact_date, parallel, request, require, timestamp
+
+XML = "gradle/verification-metadata.xml"
+WRAPPER = "gradle/wrapper/gradle-wrapper.properties"
+JAR = "gradle/wrapper/gradle-wrapper.jar"
+VERSION = r"(\d+(?:\.\d+){1,3})"
+
+
+def scan(root, config):
+    for path in config["files"]:
+        text = (root / path).read_text()
+        patterns = {
+            "plugin": r'^\s*id\("([\w.-]+)"\)\s+version\s+"' + VERSION + '"',
+            "maven": r'^[ \t]*\w+\((?:platform\()?"([\w.-]+:[\w.-]+):' + VERSION + '"',
+            "micronaut": r'^\s*(micronaut)\s*\{\s*version\("' + VERSION + r'"\)',
+        }
+        for kind, pattern in patterns.items():
+            for match in re.finditer(pattern, text, re.M):
+                name, current = match.groups()
+                if kind == "plugin":
+                    name = f"{name}:{name}.gradle.plugin"
+                if kind == "micronaut":
+                    name = "io.micronaut.platform:micronaut-platform"
+                yield dict(kind=kind, name=name, current=current, path=path,
+                           id=f"{kind}:{name}", offset=match.start(2))
+        # Never silently drop literal pins when a project adopts a new version syntax.
+        for line in text.splitlines():
+            if re.match(r'^\s*(?:id\("[\w.-]+"\)\s+version\b|\w+\((?:platform\()?"[\w.-]+:[\w.-]+:)', line):
+                require(any(re.match(pattern, line) for pattern in patterns.values()),
+                        f"unsupported Gradle version in {path}: {line.strip()[:100]}")
+    if config.get("wrapper"):
+        text = (root / WRAPPER).read_text()
+        match = re.search(r"^distributionUrl=https\\://services\.gradle\.org/distributions/gradle-"
+                          + VERSION + r"-bin\.zip$", text, re.M)
+        require(match and re.search(r"^distributionSha256Sum=[a-f0-9]{64}$", text, re.M),
+                "expected pinned official Gradle distribution")
+        yield dict(kind="wrapper", name="gradle", id="wrapper:gradle",
+                   current=match[1], path=WRAPPER, offset=match.start(1))
+
+
+def inventory(path):
+    root = ET.parse(path)
+    config = root.find("{*}configuration")
+    require(config is not None and config.findtext("{*}verify-metadata") == "true"
+            and len(config) == 2 and config.findtext("{*}verify-signatures") == "false",
+            "expected SHA-256 verification including metadata, no trust exemptions")
+    hashes = {}
+    for component in root.findall("{*}components/{*}component"):
+        gav = ":".join(component.attrib[k] for k in ("group", "name", "version"))
+        for artifact in component:
+            key = (gav, artifact.attrib["name"])
+            sha = artifact.find("{*}sha256")
+            require(len(artifact) == 1 and sha is not None and not len(sha)
+                    and re.fullmatch("[a-f0-9]{64}", sha.attrib["value"]) and key not in hashes,
+                    f"ambiguous Gradle hash {key}")
+            hashes[key] = sha.attrib["value"]
+    require(hashes, "empty Gradle inventory")
+    return hashes
+
+
+def evidence(key, cutoff):
+    gav, filename = key
+    coord, v = gav.rsplit(":", 1)
+    require("snapshot" not in v.lower(), f"mutable snapshot: {gav}")
+    row = artifact_date(coord, v, filename, portal=coord.endswith(".gradle.plugin"))
+    require(timestamp(row["published"]) <= cutoff, f"cooling {row}")
+    return row
+
+
+def delta(old, new, cutoff):
+    for key in old.keys() & new.keys():
+        require(old[key] == new[key], f"Gradle hash changed: {key}")
+    return parallel(lambda key: evidence(key, cutoff), sorted(new.keys() - old.keys()))
+
+
+def apply(root, items, cutoff, state, command, config):
+    xml = root / XML
+    old = inventory(xml)
+    files = {XML}
+    for item in sorted(items, key=lambda i: -i["offset"]):
+        path = root / item["path"]
+        text, offset, v = path.read_text(), item["offset"], item["latest"]
+        require(text[offset:].startswith(item["current"]), "stale Gradle selection")
+        text = text[:offset] + v + text[offset + len(item["current"]):]
+        if item["kind"] == "wrapper":
+            text = re.sub(r"distributionSha256Sum=[a-f0-9]{64}",
+                          "distributionSha256Sum=" + item["checksum"], text)
+            jar = request(f"https://raw.githubusercontent.com/gradle/gradle/v{v}/{JAR}")
+            require(hashlib.sha256(jar).hexdigest() == item["wrapperChecksum"], "bad wrapper")
+            (root / JAR).write_bytes(jar)
+            files.add(JAR)
+        path.write_text(text)
+        files.add(item["path"])
+
+    state.mkdir()
+    expected = {name: (root / name).read_bytes() for name in files - {XML}}
+    (state / "baseline.xml").write_bytes(xml.read_bytes())
+    known = {gav for gav, _ in old}
+    (state / "known").write_text("\n".join(sorted(known)))
+    env = dict(AGE_STATE=str(state), AGE_CUTOFF=str(cutoff), AGE_PYTHON=sys.executable,
+               AGE_HANDLER=str(Path(__file__).resolve()))
+    gradle = ["./gradlew", "--no-configuration-cache", "--no-daemon", "--console=plain"]
+    # Warm Gradle caches otherwise omit parent POMs and imported BOM metadata.
+    # Generate from scratch so retired artifacts don't stay trusted.
+    xml.unlink()
+    command(gradle + ["-I", str(Path(__file__).with_name("guard.gradle").resolve()),
+                      "--refresh-dependencies", "--write-verification-metadata", "sha256", "help"], root, env)
+    require(not (state / "blocked").exists(), "blocked Gradle component")
+    new = inventory(xml)
+    ids = {gav for gav, _ in new}
+    resolved = set((state / "resolved").read_text().split())
+    require(resolved and resolved <= ids, f"unverified Gradle components: {resolved - ids}")
+    for item in items:
+        if item["kind"] != "wrapper":
+            require(item["name"] + ":" + item["latest"] in ids, "requested version not resolved: " + item["id"])
+    checks = delta(old, new, cutoff)
+    expected[XML] = xml.read_bytes()
+    command(gradle + ["--dependency-verification", "strict", "--dry-run", *config["tasks"]], root, {})
+    for name, content in expected.items():
+        require((root / name).read_bytes() == content, f"Gradle modified verified input {name}")
+    return files, dict(components=len(ids), artifacts=len(new), added=sorted(ids - known),
+                       removed=sorted(known - ids), evidence=checks)
+
+
+def classpath(state, cutoff):
+    old = inventory(state / "baseline.xml")
+    jars = json.loads((state / "classpath.json").read_text())
+    new = {}
+    for gav, filename in jars:
+        path = Path(filename)
+        with path.open("rb") as jar:
+            new[gav, path.name] = hashlib.file_digest(jar, "sha256").hexdigest()
+    return delta(old, new, cutoff)
+
+
+if __name__ == "__main__":
+    state = Path(os.environ["AGE_STATE"])
+    cutoff = float(os.environ["AGE_CUTOFF"])
+    if sys.argv[1:] == ["--classpath"]:
+        rows = classpath(state, cutoff)
+    else:
+        rows = parallel(lambda gav: evidence((gav, None), cutoff), sys.argv[1:])
+    with (state / "checks.jsonl").open("a") as log:
+        for row in rows:
+            print(json.dumps(row), file=log)
