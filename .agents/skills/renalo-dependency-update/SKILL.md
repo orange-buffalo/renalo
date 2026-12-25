@@ -48,7 +48,31 @@ git log --oneline --decorate -n 10
 python3 -B -c 'import sys; sys.path.insert(0, ".opencode/skills/dependency-update"); import gh_client; gh_client.transport("orange-buffalo/renalo", "fetch", "--no-tags", "refs/heads/main:refs/remotes/origin/main")'
 ```
 
-Require an authenticated GitHub session, the `orange-buffalo/renalo` repository, `main` as the default branch, and a clean worktree. Use `gh api` for GitHub metadata and `gh release download` for release assets. Use the active `gh` credential for Git transfers. Stop on authentication failure; never fall back to anonymous GitHub access. If currently on `main`, fast-forward it and create a descriptive branch:
+Require an authenticated GitHub session, the `orange-buffalo/renalo` repository, `main` as the default branch, and a clean worktree. Use `gh api` for GitHub metadata and `gh release download` for release assets. Use the active `gh` credential for Git transfers. Stop on authentication failure; never fall back to anonymous GitHub access.
+
+### In OpenCode
+
+Leave the original checkout on its current branch and commit, even when starting on a feature branch. Record its `git rev-parse --show-toplevel`. Confirm both tools below are available. In `execute`, create a dedicated worktree (use a unique name suffix on collision):
+
+```js
+return await tools.opencode.worktree_create({ name: "update-dependencies" })
+```
+
+In a second `execute` call, move the current session using the exact `directory` returned above:
+
+```js
+return await tools.opencode.session_move({ directory: "<returned absolute directory>" })
+```
+
+If either tool is unavailable or fails, stop and report the problem and any created worktree path. Never fall back to switching branches in the original checkout.
+
+In a **separate tool call** after the move takes effect, verify that `git rev-parse --show-toplevel` matches the returned directory and differs from the original. Check `git status --short --branch` and `git branch --show-current`: require a clean worktree on a new, non-`main` branch with no remote namesake (check with `gh api`). Stop on any mismatch.
+
+Only in the new worktree, require `git merge-base --is-ancestor HEAD origin/main` to succeed, then run `git merge --ff-only origin/main`. Use the actual generated branch and stay in this worktree for all remaining steps, including CI fixes and merge.
+
+### Outside OpenCode only
+
+If currently on `main`, fast-forward it and create a descriptive branch:
 
 ```bash
 git merge --ff-only origin/main
@@ -208,7 +232,7 @@ Never hide a failure by disabling a check, weakening a test, or excluding an aff
 
 ## 9. Squash-Merge Green Pull Request
 
-Only after `gh pr checks` reports that every required check has completed successfully, squash-merge the pull request:
+Only after `gh pr checks` reports that every required check has completed successfully, squash-merge the pull request. In OpenCode, add `--repo orange-buffalo/renalo` to both merge commands below so branch deletion is remote-only. Never check out `main` or remove the session's worktree during cleanup.
 
 ```bash
 gh pr merge <pr-number> --squash --delete-branch
