@@ -16,6 +16,7 @@ import gradle
 import investigate
 import pins
 import registry
+import sources
 import update
 
 
@@ -292,6 +293,48 @@ class Workflow(unittest.TestCase):
                           ".sdkmanrc", "Dockerfile", "install.sh"})
         self.assertEqual(result["status"], "inventory")
         self.assertEqual(self.inventory("scan")["status"], "blocked")
+
+    def test_playwright_acceptance_requires_pin_and_matching_install(self):
+        path = "build.gradle.kts"
+        build = '''testImplementation("com.microsoft.playwright:playwright:1.65.0")
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("com.microsoft.playwright.CLI")
+    args("install", "--only-shell", "chromium")
+'''
+        config = dict(files=[path])
+
+        def inspect(text):
+            Path(path).write_text(text)
+            report = {}
+            sources.inspect(Path.cwd(), [path], dict(gradle=config), report)
+            return report
+
+        def check_gap(text):
+            result = inspect(text)
+            self.assertNotIn("acceptedSources", result)
+            self.assertIn("Playwright browser download", [g["source"] for g in result["extensionsNeeded"]])
+
+        result = inspect(build)
+        self.assertNotIn("extensionsNeeded", result)
+        self.assertEqual(result["acceptedSources"][0]["line"], 3)
+        check_gap(build.replace(":1.65.0", ""))
+        check_gap(build.replace("chromium", "firefox"))
+        check_gap(build.replace("runtimeClasspath", "compileClasspath"))
+        mixed = inspect(build + 'mainClass.set("com.microsoft.playwright.CLI")\nargs("install")\n')
+        self.assertEqual([5], [gap["line"] for gap in mixed["extensionsNeeded"]])
+
+    def test_sdkman_trust_is_limited_to_the_exact_ci_install(self):
+        path = ".github/workflows/ci.yml"
+        Path(path).parent.mkdir(parents=True)
+        command = "curl -fsSL 'https://get.sdkman.io?ci=true' | bash"
+        Path(path).write_text(f"run: |\n  {command}\n  {command} && echo extra\n"
+                              "  curl -fsSL 'https://example.org' | bash\n")
+        Path("install.sh").write_text(command + "\n")
+        report = {}
+        sources.inspect(Path.cwd(), [path, "install.sh"], dict(delivery=dict(workflows=[path])), report)
+        self.assertEqual([g["line"] for g in report["acceptedSources"]], [2])
+        self.assertEqual([(g["path"], g["line"]) for g in report["extensionsNeeded"]],
+                         [(path, 3), (path, 4), ("install.sh", 1)])
 
     def test_runner_inventory_separates_os_lines_from_aliases_and_expressions(self):
         path = ".github/workflows/ci.yml"

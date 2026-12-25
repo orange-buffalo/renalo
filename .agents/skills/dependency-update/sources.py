@@ -59,6 +59,19 @@ def inputs(policy):
     return paths
 
 
+def trusted_playwright(lines, number):
+    """Only accept the pinned test CLI's Chromium shell, never a general download."""
+    if number < 2:
+        return False
+    if [line.strip() for line in lines[number - 2:number + 1]] != [
+            "classpath = sourceSets.test.get().runtimeClasspath",
+            'mainClass.set("com.microsoft.playwright.CLI")',
+            'args("install", "--only-shell", "chromium")']:
+        return False
+    return any(re.fullmatch(r'testImplementation\("com\.microsoft\.playwright:playwright:'
+                            + gradle.VERSION + r'"\)', line.strip()) for line in lines)
+
+
 def inspect(root, files, policy, report):
     configured = inputs(policy)
     delivery = policy.get("delivery", {})
@@ -102,13 +115,17 @@ def inspect(root, files, policy, report):
         if name in ("bun.lock", "bun.lockb"):
             continue
         stages = {"scratch"}
-        for number, raw in enumerate(text.splitlines(), 1):
+        lines = text.splitlines()
+        for number, raw in enumerate(lines, 1):
             line = raw.strip()
             if not line or line.startswith(("#", "//")):
                 continue
 
             def gap(label):
                 record(report, path, label, number)
+
+            def accepted(label):
+                report.setdefault("acceptedSources", []).append(dict(path=path, line=number, source=label))
 
             if path == ".sdkmanrc" and not re.fullmatch(rf"java={pins.SDK}", raw):
                 gap("unsupported SDKMAN entry")
@@ -146,7 +163,10 @@ def inspect(root, files, policy, report):
                                                         + gradle.VERSION + r')?"\)', line):
                     gap("computed Gradle dependency")
                 if "com.microsoft.playwright.CLI" in line and '"install"' in text:
-                    gap("Playwright browser download")
+                    if trusted_playwright(lines, number):
+                        accepted("Chromium headless shell via pinned Playwright Java")
+                    else:
+                        gap("Playwright browser download")
             stage = re.match(r"FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?", line, re.I) \
                 if kind == "container" else None
             if kind == "container":
@@ -166,6 +186,8 @@ def inspect(root, files, policy, report):
                     stages.add(stage[2])
             if (workflow or kind in ("container", "automation", "Gradle") or file.suffix in (".sh", ".bash")
                     or name in ("Makefile", "package.json")) and INSTALL.search(line):
-                if not (re.fullmatch(r"(?:RUN |run: )?bun install --frozen-lockfile", line)
-                        or (workflow and line.startswith(("gh release download 'jdk-", "gh release download 'bun-v")))):
+                if workflow and line == "curl -fsSL 'https://get.sdkman.io?ci=true' | bash":
+                    accepted("Unpinned SDKMAN CI installer")
+                elif not (re.fullmatch(r"(?:RUN |run: )?bun install --frozen-lockfile", line)
+                          or (workflow and line.startswith(("gh release download 'jdk-", "gh release download 'bun-v")))):
                     gap("external install or download")

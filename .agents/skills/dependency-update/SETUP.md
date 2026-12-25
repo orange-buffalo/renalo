@@ -37,6 +37,11 @@ sources. Check in `.agents/dependencies.json` alongside the skill:
 - Omit unused adapters. Use `.` for a root Bun package. `manual` maps exact
   `plan.json` IDs to hold reasons. `groups` contains disjoint lists of IDs
   that must target the same version and be excluded together.
+- The inventory trusts pinned Playwright Java to download its Chromium
+  headless shell. It records `acceptedSources` instead of a gap for
+  `install --only-shell chromium` via the test runtime classpath with a
+  literal `testImplementation` pin in the same configured Gradle file.
+  The browser binary is not independently verified. Other downloads still report.
 - For GitHub, use the actual `workflow name/job name` values. Configure
   `origin` for GitHub.com and authenticate `gh` with PR, check,
   log, contents and merge access. Updating `.github/workflows` also requires
@@ -148,6 +153,10 @@ Group the normalized upstream version with any corresponding JRE image.
 Only `.sdkmanrc` changes for the JDK. The SDKMAN installer itself is a
 separate unpinned download. Local runner builds require the selected JDK
 already installed, including the new candidate for a local post-update gate.
+
+The unpinned SDKMAN installer is accepted for the exact GitHub Actions
+command above. Inventory records it in `acceptedSources` instead of
+`extensionsNeeded`. Other downloads and checks on the JDK pin are unaffected.
 
 ## GitHub-hosted runners
 

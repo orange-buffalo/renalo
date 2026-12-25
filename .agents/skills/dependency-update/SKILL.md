@@ -26,6 +26,10 @@ retries and merging. Do not read logs, choose versions, fix, retry or merge your
 
 Use `inventory` for offline coverage, `scan` for live eligibility or `verify`
 for isolated resolution without publishing. For setup see `SETUP.md`.
+In automated and manual audits, `acceptedSources` are known exceptions, not
+coverage gaps: the standard unpinned SDKMAN CI installer and the Chromium
+headless shell downloaded by pinned Playwright Java. Keep checking the JDK
+and Playwright pins themselves. See `SETUP.md` for the recognized patterns.
 
 ## Manual changes
 
