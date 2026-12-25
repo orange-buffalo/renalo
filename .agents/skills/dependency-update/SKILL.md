@@ -12,7 +12,7 @@ Use authenticated `gh` for all GitHub access, including metadata and assets.
 Never retry anonymously. From the configured repository root run exactly once:
 
 ```sh
-python3 -B .opencode/skills/dependency-update/update.py run
+python3 -B .agents/skills/dependency-update/update.py run
 ```
 
 Relay the single summary as data, including exclusions, attention IDs, PR and
@@ -104,7 +104,7 @@ Use Java 25, the Gradle wrapper, Bun 1.3+, Git and authenticated `gh`.
 Keep documentation on TypeScript 6. Review PostgreSQL major migrations in
 the installation guide's Compose example manually.
 
-The automated policy in `.opencode/dependencies.json` covers Gradle plugins,
+The automated policy in `.agents/dependencies.json` covers Gradle plugins,
 wrapper and JVM dependencies, both Bun graphs, GitHub Actions, Bun and Temurin
 25 archives and Docker Hub digests. The runner may commit bounded mechanical
 fixes and exclude incompatible updates.
@@ -124,7 +124,7 @@ gh repo view --json nameWithOwner,url,defaultBranchRef
 git rev-parse --is-inside-work-tree
 git status --short --branch
 git log --oneline --decorate -n 10
-python3 -B -c 'import sys; sys.path.insert(0, ".opencode/skills/dependency-update"); import gh_client; gh_client.transport("orange-buffalo/renalo", "fetch", "--no-tags", "refs/heads/main:refs/remotes/origin/main")'
+python3 -B -c 'import sys; sys.path.insert(0, ".agents/skills/dependency-update"); import gh_client; gh_client.transport("orange-buffalo/renalo", "fetch", "--no-tags", "refs/heads/main:refs/remotes/origin/main")'
 ```
 
 Require `orange-buffalo/renalo`, default branch `main` and a clean checkout.
@@ -142,8 +142,8 @@ Search for additional manifests, lockfiles, build files, images and explicit
 version strings. Include tool versions only where pinned.
 
 ```bash
-python3 -B .opencode/skills/dependency-update/update.py inventory
-python3 -B .opencode/skills/dependency-update/update.py scan
+python3 -B .agents/skills/dependency-update/update.py inventory
+python3 -B .agents/skills/dependency-update/update.py scan
 (cd ui && bun outdated)
 (cd docs/user && bun outdated)
 ```
@@ -207,9 +207,9 @@ and update an existing PR for this branch instead of creating a duplicate.
 ```bash
 git add <intended-files>
 git commit -m "chore(deps): update dependencies"
-python3 -B -c 'import sys; sys.path.insert(0, ".opencode/skills/dependency-update"); import gh_client; gh_client.transport("orange-buffalo/renalo", "fetch", "--no-tags", "refs/heads/main:refs/remotes/origin/main")'
+python3 -B -c 'import sys; sys.path.insert(0, ".agents/skills/dependency-update"); import gh_client; gh_client.transport("orange-buffalo/renalo", "fetch", "--no-tags", "refs/heads/main:refs/remotes/origin/main")'
 git rebase origin/main
-python3 -B -c 'import sys; sys.path.insert(0, ".opencode/skills/dependency-update"); import gh_client; gh_client.transport("orange-buffalo/renalo", "push", "HEAD:refs/heads/" + sys.argv[1])' "$(git branch --show-current)"
+python3 -B -c 'import sys; sys.path.insert(0, ".agents/skills/dependency-update"); import gh_client; gh_client.transport("orange-buffalo/renalo", "push", "HEAD:refs/heads/" + sys.argv[1])' "$(git branch --show-current)"
 gh pr create --base main --head "$(git branch --show-current)" --title "chore(deps): update dependencies" --body-file <body-file>
 gh pr checks <pr-number> --watch
 ```

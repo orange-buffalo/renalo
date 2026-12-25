@@ -22,8 +22,8 @@ import sources
 from github import PullRequest, fetch
 from registry import SECONDS, decide, parallel, require, starvation, utc
 
-POLICY = ".opencode/dependencies.json"
-SKILL = ".opencode/skills/dependency-update"
+POLICY = ".agents/dependencies.json"
+SKILL = ".agents/skills/dependency-update"
 
 
 def save(path, value):

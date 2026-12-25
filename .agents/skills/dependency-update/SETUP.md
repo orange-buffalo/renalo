@@ -6,7 +6,7 @@ Use Linux, Python 3.11+, Git with a commit identity, the project's pinned
 tools and a trusted checkout. Inventory direct pins and build inputs first.
 These adapters query public npm, Maven Central, the Gradle Plugin Portal,
 official Gradle endpoints, GitHub and Docker Hub. Only configure public projects using those
-sources. Check in `.opencode/dependencies.json` alongside the skill:
+sources. Check in `.agents/dependencies.json` alongside the skill:
 
 ```json
 {
@@ -162,11 +162,11 @@ The runner is self-contained. Keep this directory tracked together with
 the project policy and baselines. Run from the repository root:
 
 ```sh
-python3 -B .opencode/skills/dependency-update/test_update.py
-python3 -B .opencode/skills/dependency-update/update.py inventory
-python3 -B .opencode/skills/dependency-update/update.py scan
+python3 -B .agents/skills/dependency-update/test_update.py
+python3 -B .agents/skills/dependency-update/update.py inventory
+python3 -B .agents/skills/dependency-update/update.py scan
 # After committing runner, policy and baselines:
-python3 -B .opencode/skills/dependency-update/update.py verify
+python3 -B .agents/skills/dependency-update/update.py verify
 ```
 
 `inventory` lists configured pins in `inventory.json` and checks coverage
@@ -177,7 +177,7 @@ local evidence. Schedule the following command only after review, setting
 the working directory, PATH, Git/gh identity and credentials in the job:
 
 ```sh
-python3 -B .opencode/skills/dependency-update/update.py run
+python3 -B .agents/skills/dependency-update/update.py run
 ```
 
 Send stdout to the scheduler's notification channel **even on success**.
