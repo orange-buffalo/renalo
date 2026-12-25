@@ -8,7 +8,14 @@ description: Update dependencies manually, audit release age and graph changes, 
 - **“Update dependencies” or “update all dependencies” means manual.**
   Read the project-specific instructions through the end. Follow **Manual
   dependency branch** then **Comprehensive manual updates**. In OpenCode move
-  the session to the new worktree before inventory or edits. A policy file,
+  the session to the new worktree before inventory or edits. **Manual means
+  agent-led through completion.** A full update includes committing verified
+  changes, pushing the branch, opening or updating the PR, waiting for CI
+  and investigating failures. Do not hand these steps to the user for
+  routine review. **CI owns full builds, suites and packaging.** Keep local
+  validation small and targeted, including during fixes. Follow explicit
+  scope limits and project restrictions. Merge only as authorized by the
+  project or user. A policy file,
   a schedule or permission to publish does not select automation in chat.
 - A named change or feature uses the relevant manual checks; an audit or
   preview stops at the requested scope. A status question is read-only.
@@ -25,17 +32,20 @@ diagnoses, exclusions, retries and merge confirmation. Group fast steps.
 During long steps update about once a minute with elapsed time, the specific
 wait, new evidence and what happens next. Tool output alone isn't an update.
 
-- Manual: use bounded waits. For long commands capture output privately and
-  check the current task or log activity while the command runs. For CI use
+- Manual: if a command moves to the background, preserve its handle and use its
+  completion notification. Resume at the next check or investigate the
+  failure. Never count a background launch as completion, start a duplicate
+  or close the update as “ready for review” with work pending. For CI use
   `gh pr checks <pr>` and `gh run view <run> --json headSha,status,jobs` to
   identify the job and active step on the current PR head. Use short watch
   windows (e.g. `timeout 30s gh pr checks <pr> --watch --interval 10`).
   A watch timeout or pending checks are not a build failure. On failure,
   announce it, confirm the head, inspect `gh run view <run> --log-failed`,
   and start a **linked investigation** (below) with the failing job, head
-  and sanitized evidence. Reproduce in the worktree and report the cause
-  and proposed fix. Respect project approval
-  gates before publishing fixes or retrying. Do not switch to automation.
+  and sanitized evidence. Use a narrow reproducer if useful and report the cause
+  and proposed fix. Verify and publish in-scope fixes on the same branch,
+  subject to explicit project restrictions. Watch the new head again.
+  Do not switch to automation.
 - Runner (including long scans): take a `status` baseline first. Launch the
   requested command **once**, in the background for long operations. Stay
   on the turn and listen for milestones with the returned cursor:
@@ -151,7 +161,13 @@ and Playwright pins themselves. See `SETUP.md` for the recognized patterns.
 - Use the project's registries and native filters. Never send private names
   to public registries. Check every new transitive, tool and platform artifact
   against the same cutoff and baseline integrity. Defer unverifiable changes.
-  Install frozen, run the project's checks and report evidence and gaps.
+  Use frozen installs where needed and report evidence and gaps.
+- Keep dependency resolution, integrity and diff review local. Optionally
+  run one focused check for a concrete risk, such as a single failing test.
+  Do not run full builds, test suites, image builds or aggregate verification
+  locally before publication or when investigating CI. Use the PR checks;
+  if required CI coverage is missing, report the gap instead of substituting
+  a local suite or claiming success.
 
 ### GitHub-hosted runners
 
@@ -198,8 +214,10 @@ available. Use two separate `execute` calls:
 
 After the move, verify in a new tool call that the top level is the returned
 directory, distinct from the original, with the same Git common directory.
-If resuming this step in the same session, verify the recorded worktree
-instead of creating another. Require a clean `git status --porcelain` and
+On resuming an existing update, verify its recorded worktree, branch,
+base, diff, check results and remote PR state. Continue at the first
+unfinished step there; preserve in-scope edits. For a new worktree
+require a clean `git status --porcelain` and
 `git merge-base --is-ancestor HEAD <fetched-base>` before changing branches.
 
 **A detached HEAD is normal.** Check `git branch --show-current`:
@@ -235,9 +253,11 @@ and decision. Report uncovered sources, unverifiable artifacts and deferrals.
 Verify checksums, image digests and action commits. Read release notes and
 migration guides for major upgrades and failures. Preserve existing behavior
 and keep verification enabled. Review the complete diff before publishing.
-Follow the project's authorization and CI policy for publication and merging.
-If publishing, summarize upgrades, compatibility fixes, deferrals and checks
-in the pull request. Wait for CI, investigate failures and verify fixes.
+If no changes are eligible, report why and finish without an empty PR.
+Otherwise commit only the reviewed update and compatibility fixes, push the
+branch and create or update one PR. Summarize upgrades, compatibility fixes,
+deferrals and checks in the pull request. Wait for CI on the exact PR head,
+investigate failures and verify fixes. Follow the project's merge policy.
 Never bypass required checks. Confirm the final PR state and report the URL,
 outcome, retained versions and any unresolved risks.
 
@@ -256,10 +276,14 @@ fixes and exclude incompatible updates.
 
 ### Full manual Renalo update
 
-For a request to update all dependencies, complete the following workflow
-through publication, CI and squash-merge. For an audit only, report discovery
-results. For a named dependency, apply only the relevant checks and changes.
-Follow `AGENTS.md` for formatting, documentation, tests and generated files.
+“Update dependencies” and “update all dependencies” authorize this workflow
+through commit, push, PR, CI investigation, compatible fixes and squash-merge.
+This is the exception to generic same-turn commit and local build rules.
+Do not wait for routine user review or switch to `renalo-pull-request`.
+When resuming, check the existing worktree, commits and PR first. Continue
+from the first unfinished step without duplicating a commit or PR.
+For an audit only, report discovery results. For a named dependency, apply
+only the relevant checks and changes.
 
 #### 1. Verify the repository and prepare the branch
 
@@ -325,23 +349,18 @@ marker. Preserve archive checksums and tool/image alignment. Apply `SETUP.md`
 rules for movable tags and same-version rebuilds. Rerun the reports and
 account for each retained direct version, including grouped updates.
 
-#### 4. Verify compatibility and merge readiness
+#### 4. Review compatibility before publishing
 
 Make the smallest behavior-preserving migrations. If an upgrade removed
-behavior, obtain approval before changing it. After UI source changes run
-`bun run format` from `ui/`. For the full update run:
+behavior, obtain approval before changing it. Format changed UI sources.
+Check the dependency diff and integrity evidence. A small targeted check
+is optional for a specific risk. Proceed directly to publication.
 
-```bash
-(cd ui && bun run check && bun run test && bun run build)
-(cd docs/user && bun install --frozen-lockfile && bun run check && bun run build)
-./gradlew build
-./gradlew --no-configuration-cache jibBuildTar
-docker build --build-arg RENALO_DOCS_SITE_URL=http://localhost --tag renalo-docs:dependency-update docs/user
-```
-
-Inspect Playwright trace screenshots for frontend behavior or rendering
-changes. Manifest-only and lockfile-only updates need no new product docs.
-Resolve runtime and migration risks before publishing or ask for guidance.
+`Build/build` on the PR is the full validation gate. Never run the Gradle
+build, whole suites, Playwright suite, UI or docs builds, Jib or Docker
+packaging locally, even for remediation. A stopped local full build is
+not a failed CI check or a reason to repeat it. Use CI traces for UI
+failures. Manifest-only and lockfile-only updates need no new product docs.
 
 #### 5. Publish and wait for checks
 
@@ -363,13 +382,13 @@ Between watch windows check `Build/build` on the current head and report
 the active step and elapsed time as described in **Live progress in chat**.
 A watch timeout means refresh status. For failures inspect `gh pr checks`,
 `gh run view <run-id>` and `gh run view <run-id> --log-failed`. Start the
-**Linked investigation** above. Reproduce the smallest relevant failure,
-fix the root cause locally and verify. Report the cause, diff and checks.
-**Wait for explicit user approval before committing or pushing remediation
-or retrying CI.** Use a new commit, never amend. If rebasing requires
+**Linked investigation** above immediately. Use a narrow local reproducer
+if helpful. Report the cause, diff and checks. For a clear, behavior-preserving
+dependency fix, commit and push to the same PR and verify in CI without a
+review handoff. Use a new commit, never amend. If rebasing requires
 `--force-with-lease`, verify the exact previous SHA with `gh api` and pass
 the explicit lease to `gh_client.transport`. Never use plain `--force`.
-Watch each new run and repeat the review gate on every failure. Never weaken
+Watch each new head and investigate every failure. Never weaken
 checks or exclude an affected dependency to hide a failure. For unrelated,
 confirmed flaky or unresolved failures, leave the PR open and report.
 

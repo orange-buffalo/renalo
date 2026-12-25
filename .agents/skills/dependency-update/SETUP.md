@@ -42,7 +42,9 @@ sources. Check in `.agents/dependencies.json` alongside the skill:
   `install --only-shell chromium` via the test runtime classpath with a
   literal `testImplementation` pin in the same configured Gradle file.
   The browser binary is not independently verified. Other downloads still report.
-- For GitHub, use the actual `workflow name/job name` values. Configure
+- Use PR CI for full builds, suites and packaging. Do not duplicate these
+  locally. Keep local checks focused on the affected dependency or failure.
+  For GitHub, use the actual `workflow name/job name` values. Configure
   `origin` for GitHub.com and authenticate `gh` with PR, check,
   log, contents and merge access. Updating `.github/workflows` also requires
   workflow write access on the **push** credential. Require up-to-date PR branches and the
@@ -59,9 +61,9 @@ sources. Check in `.agents/dependencies.json` alongside the skill:
   request to the configured repo. No anonymous fallback or saved Git config.
   Do not pass credentials to builds. Runner-launched `./gradlew` commands
   preseed the default wrapper cache via `gh` and verify the distribution SHA.
-- Without remote CI, use e.g.
-  `"gate":{"type":"local","commands":[["./gradlew","--dependency-verification","strict","build"]]}`.
-  Each argv array runs at the candidate root; include **all** project checks.
+- Only for explicitly authorized offline automation without remote CI,
+  `gate.type` may be `local` with `commands` as argv arrays of small
+  targeted checks at the candidate root. Do not substitute this for required CI.
   Use a dedicated clean checkout of the base. Success fast-forwards locally.
 - Failure investigation is a caller responsibility. The runner needs no
   model credentials or agent runtime. Remove obsolete `investigator.model`
