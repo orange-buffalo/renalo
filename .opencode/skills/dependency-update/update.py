@@ -11,12 +11,14 @@ import sys
 import tempfile
 import time
 import traceback
+import xml.etree.ElementTree as ET
 
 import bun
 import gh_client
 import gradle
 import investigate
 import pins
+import sources
 from github import PullRequest, fetch
 from registry import SECONDS, decide, parallel, require, starvation, utc
 
@@ -69,21 +71,53 @@ def group(policy, key):
     return next((set(g) for g in policy.get("groups", []) if key in g), {key})
 
 
-def plan(root, policy, cutoff, history):
+@contextmanager
+def adapter(report, path, label):
+    try:
+        yield
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, ET.ParseError):
+        # Keep raw specs, private registry URLs and credentials out of notifications.
+        sources.record(report, path, label + ": check configuration or extend adapter")
+        raise
+
+
+def plan_local(root, policy, report):
+    files = git("ls-files", "--cached", "--others", "--exclude-standard", "-z", cwd=root)
+    sources.inspect(root, set(files.split("\0")) - {"", SKILL + "/guard.gradle"}, policy, report)
     items = []
     for path in policy.get("bun", []):
-        items.extend(bun.scan(root, path))
+        with adapter(report, str(Path(path) / "package.json"), "Bun manifest or lock"):
+            items.extend(bun.scan(root, path))
     if "gradle" in policy:
-        gradle.inventory(root / gradle.XML)
-        items.extend(gradle.scan(root, policy["gradle"]))
+        config = policy["gradle"]
+        with adapter(report, gradle.XML, "Gradle verification metadata"):
+            gradle.inventory(root / gradle.XML)
+        for path in config["files"]:
+            with adapter(report, path, "Gradle declarations"):
+                items.extend(gradle.scan(root, {"files": [path]}))
+        if config.get("wrapper"):
+            with adapter(report, gradle.WRAPPER, "Gradle wrapper"):
+                items.extend(gradle.scan(root, {"files": [], "wrapper": True}))
     if "delivery" in policy:
-        items.extend(pins.scan(root, policy["delivery"]))
+        with adapter(report, POLICY, "delivery workflows, tools or images"):
+            items.extend(pins.scan(root, policy["delivery"]))
+    return items
+
+
+def plan(root, policy, cutoff, history, report):
+    items = plan_local(root, policy, report)
+    require(not any(gap["source"] in ("Bun registry override", "registry configuration",
+                                      "additional Gradle repository", "unreadable or linked input")
+                    for gap in report.get("extensionsNeeded", [])), "unverified dependency source")
     keys = {i["id"] for i in items}
     require(items and len(items) == len(keys), "empty or duplicate dependency inventory")
     require(policy.get("manual", {}).keys() <= keys, "missing manual dependency")
     observations = history.with_name("action-refs.json")
     refs = json.loads(observations.read_text()) if observations.exists() else {}
     parallel(lambda i: decide(i, cutoff, policy, refs), items)
+    for item in items:
+        if item["status"] == "unknown":
+            report.setdefault("unknownSources", []).append(item["id"])
     save(observations, refs)
     previous = json.loads(history.read_text()) if history.exists() else {}
     save(history, starvation(previous, items, policy.get("auditAfter", 3)))
@@ -163,6 +197,11 @@ def clean_base(base, sha):
 
 
 def workflow(mode, policy, state, folder, report):
+    if mode == "inventory":
+        items = plan_local(Path.cwd(), policy, report)
+        save(folder / "inventory.json", items)
+        report["pins"] = len(items)
+        return "inventory"
     gate, base = policy["gate"], policy["base"]
     require(gate["type"] in ("github", "local"), "configure a build gate")
     delivery = policy.get("delivery", {})
@@ -190,10 +229,10 @@ def workflow(mode, policy, state, folder, report):
     cutoff = time.time() - max(SECONDS, policy.get("cooldown", SECONDS))
     report.update(base=sha, cutoff=utc(cutoff), exclusions={}, fixes=[], attempts=0)
     if mode == "scan":
-        items = plan(Path.cwd(), policy, cutoff, state / "history.json")
+        items = plan(Path.cwd(), policy, cutoff, state / "history.json", report)
     else:
         with checkout(sha) as tree:
-            items = plan(tree, policy, cutoff, state / "history.json")
+            items = plan(tree, policy, cutoff, state / "history.json", report)
     save(folder / "plan.json", items)
     report["counts"] = dict(Counter(i["status"] for i in items))
     report["attention"] = [i["id"] for i in items if i["status"] in ("unknown", "audit")]
@@ -281,7 +320,7 @@ def workflow(mode, policy, state, folder, report):
 def main():
     os.environ.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["scan", "verify", "run"])
+    parser.add_argument("mode", choices=["inventory", "scan", "verify", "run"])
     mode = parser.parse_args().mode
     os.umask(0o077)
     require(Path(git("rev-parse", "--show-toplevel")) == Path.cwd(), "run from repository root")
@@ -291,7 +330,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         folder = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-", time.gmtime()), dir=state))
         (state / "build-home").mkdir(exist_ok=True)
-        report = {"report": str(folder), "mode": mode}
+        report = {"report": folder.name, "mode": mode}
         try:
             policy = json.loads(Path(POLICY).read_text())
             report["status"] = workflow(mode, policy, state, folder, report)
@@ -301,6 +340,8 @@ def main():
                 if isinstance(exc, subprocess.CalledProcessError):
                     print(exc.stderr, file=log)
             report.update(status="blocked", error=type(exc).__name__)
+        if report.get("extensionsNeeded") or report.get("unknownSources"):
+            report["notice"] = "Incomplete dependency coverage. Review reported sources and schedule adapter extensions."
         save(folder / "summary.json", report)
         brief = {k: v for k, v in report.items() if k != "active"}
         print(json.dumps(brief))

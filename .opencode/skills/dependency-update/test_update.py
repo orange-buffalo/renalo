@@ -202,7 +202,7 @@ class Workflow(unittest.TestCase):
         self.folder.mkdir()
         self.report = {}
         items = [dict(id=k, current="1", latest="2", published="past", status="ready") for k in "ABC"]
-        self.enterContext(patch.object(update, "plan", return_value=items))
+        self.items = items
 
         def resolve(root, active, *args):
             self.assertEqual((root / "src.kt").read_text(), "lib.old()\n")
@@ -212,8 +212,67 @@ class Workflow(unittest.TestCase):
         self.enterContext(patch.object(update, "resolve", side_effect=resolve))
 
     def perform(self, responses):
-        with patch.object(investigate, "diagnose", side_effect=responses):
+        with patch.object(update, "plan", return_value=self.items), \
+                patch.object(investigate, "diagnose", side_effect=responses):
             return update.workflow("run", self.policy, self.folder.parent, self.folder, self.report)
+
+    def inventory(self, mode="inventory"):
+        result = subprocess.run([sys.executable, "-B", str(Path(update.__file__).resolve()), mode],
+                                text=True, capture_output=True)
+        summary = json.loads(result.stdout)
+        self.assertEqual(result.returncode, int(summary["status"] == "blocked"))
+        return summary
+
+    def test_offline_inventory_reports_unconfigured_sources_even_without_candidates(self):
+        Path("pkg").mkdir()
+        Path("pkg/package.json").write_text("{}")
+        Path(".github/workflows").mkdir(parents=True)
+        Path(".github/workflows/extra.yml").touch()
+        Path("uv.lock").touch()
+        Path("custom.lock").touch()
+        Path(update.SKILL, "guard.gradle").touch()
+        Path(".sdkmanrc").touch()
+        Path("Dockerfile").write_text("FROM alpine:3.20\nRUN apk add git\n")
+        Path("install.sh").write_text("curl https://secret@example.org/package\n")
+        Path(".gitignore").write_text("ignored/\n")
+        Path("ignored").mkdir()
+        Path("ignored/go.mod").touch()
+        result = self.inventory()
+        self.assertNotIn("secret", json.dumps(result))
+        self.assertEqual({g["path"] for g in result["extensionsNeeded"]},
+                         {"pkg/package.json", ".github/workflows/extra.yml", "uv.lock", "custom.lock",
+                          ".sdkmanrc", "Dockerfile", "install.sh"})
+        self.assertEqual(result["status"], "inventory")
+        self.assertEqual(self.inventory("scan")["status"], "blocked")
+
+    def test_new_stage_in_configured_dockerfile_visible_on_no_updates(self):
+        image = "base:1.0.0@sha256:" + "a" * 64
+        Path("Dockerfile").write_text(f"FROM {image} AS build\nFROM build\nFROM extra:2\n")
+        self.policy.update(delivery=dict(images=[dict(name="base", path="Dockerfile")]), groups=[])
+        update.save(Path(update.POLICY), self.policy)
+        update.git("add", ".")
+        update.git("commit", "-qm", "add image")
+        with patch.object(update, "decide", side_effect=lambda item, *_: item.update(status="current")):
+            status = update.workflow("verify", self.policy, self.folder.parent, self.folder, self.report)
+        self.assertEqual(status, "no-updates")
+        self.assertEqual([g["line"] for g in self.report["extensionsNeeded"]], [3])
+
+    def test_missing_evidence_is_reported_without_exposing_registry_errors(self):
+        Path("Dockerfile").write_text("FROM base:1.0.0@sha256:" + "a" * 64 + "\n")
+        self.policy.update(delivery=dict(images=[dict(name="base", path="Dockerfile")]), groups=[])
+        with patch.object(pins, "discover", side_effect=ValueError("secret")):
+            update.workflow("scan", self.policy, self.folder.parent, self.folder, self.report)
+        self.assertEqual(self.report["unknownSources"], ["image:base"])
+        self.assertNotIn("secret", json.dumps(self.report))
+
+    def test_bad_configured_source_blocks_with_location_and_without_leaking_spec(self):
+        Path("package.json").write_text(json.dumps(dict(dependencies={"pkg": "git+https://secret@example.org"})))
+        Path("bun.lock").write_text(json.dumps(dict(lockfileVersion=1, workspaces={"": {}}, packages={})))
+        update.save(Path(update.POLICY), dict(self.policy, bun=["."]))
+        result = self.inventory("scan")
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("package.json", {g["path"] for g in result["extensionsNeeded"]})
+        self.assertNotIn("secret", json.dumps(result))
 
     def test_fix_exclude_rebuild_and_fast_forward(self):
         edit = dict(path="src.kt", before="lib.old()", after="lib.new()")

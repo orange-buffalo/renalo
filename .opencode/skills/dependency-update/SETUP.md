@@ -28,7 +28,6 @@ sources. Check in `.opencode/dependencies.json` alongside the skill:
     "timeout": 3600
   },
   "investigator": {
-    "model": "openai/gpt-6.3-astra",
     "sources": ["build.gradle.kts", "ui/package.json", "src/main/**/*.kt"],
     "editable": []
   }
@@ -59,8 +58,11 @@ sources. Check in `.opencode/dependencies.json` alongside the skill:
   `"gate":{"type":"local","commands":[["./gradlew","--dependency-verification","strict","build"]]}`.
   Each argv array runs at the candidate root; include **all** project checks.
   Use a dedicated clean checkout of the base. Success fast-forwards locally.
-- Configure OpenCode V2 on PATH and the provider key (`OPENAI_API_KEY` or
-  `ANTHROPIC_API_KEY`) in the scheduler's environment. Investigation runs
+- For failure investigation, put OpenCode V2 on PATH and set
+  `DEPENDENCY_UPDATE_MODEL` to an available `provider/model` ID and the
+  corresponding `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in the scheduler's
+  environment. An explicit `investigator.model` overrides the variable.
+  A missing model stops diagnosis. Green runs need neither. Investigation runs
   standalone with a disposable home. `sources` and `editable` are Git
   pathspecs for tracked text only. The investigator sees selected files,
   update IDs and a redacted log tail (up to 96 KB); use only material suitable
@@ -154,46 +156,45 @@ Add `delivery` to the policy, e.g.:
   installer behavior, runner OS and build-time downloads separately. These
   checks cover configured direct pins, not the internals of actions or images.
 
-## Portable updates
-
-Keep this whole directory tracked. All runner code, tests and instructions
-live here. `scan`, `verify` and `run` require no bootstrap installation.
-Project policy, baselines and reports stay outside the shared directory.
-
-On a host with the trusted `bootstrap-project` master, a tracked
-`.opencode/dependency-base.json` with `sync:true` enrolls a pristine copy
-in session-start refresh. The global instruction invokes `quality.py
-sync-runner .` on the first development task. Review and commit the resulting
-diff before scheduling. Set `sync:false` to pause. Local drift blocks the
-whole refresh. To enroll a reviewed matching copy manually:
-
-```sh
-python3 -IB ~/.config/opencode/skills/bootstrap-project/scripts/quality.py enroll-runner .
-```
-
-For portable fixes, add a regression test and follow the global master's
-`maintenance.md` promotion procedure. There is no automatic upstream import.
-
 ## Operation
+
+The runner is self-contained. Keep this directory tracked together with
+the project policy and baselines. Run from the repository root:
 
 ```sh
 python3 -B .opencode/skills/dependency-update/test_update.py
+python3 -B .opencode/skills/dependency-update/update.py inventory
 python3 -B .opencode/skills/dependency-update/update.py scan
 # After committing runner, policy and baselines:
 python3 -B .opencode/skills/dependency-update/update.py verify
 ```
 
-`scan` inspects the current checkout. `verify` resolves in a temporary
+`inventory` lists configured pins in `inventory.json` and checks coverage
+offline. `scan` checks live eligibility in the current checkout. Both include
+tracked and non-ignored untracked files. `verify` resolves in a temporary
 worktree at HEAD, without CI, model calls, commits or pushes. Both update
-local evidence. Schedule only after review. Example daily cron entry
-(set PATH, Git/gh identity and credentials through the job environment):
+local evidence. Schedule the following command only after review, setting
+the working directory, PATH, Git/gh identity and credentials in the job:
 
-```cron
-17 4 * * * cd /workspace/project && TMPDIR=/tmp/opencode python3 -B .opencode/skills/dependency-update/update.py run
+```sh
+python3 -B .opencode/skills/dependency-update/update.py run
 ```
 
-Send stdout and failures to the scheduler's notification channel. A small
-model can invoke the same skill and relay the JSON; no model is required
+Send stdout to the scheduler's notification channel **even on success**.
+When `notice` appears, schedule a coverage review:
+
+- `extensionsNeeded` identifies files, source types and line numbers where
+  available. Configure missing inputs or extend the adapter for those sources.
+  Unsupported configured pins, detected registry overrides and unreadable
+  inputs block live planning. Other hints are advisory; a green merge covers
+  only the configured updates.
+- `unknownSources` lists pins with missing or ambiguous evidence. Check
+  `plan.json` for transient lookup failures before planning an extension.
+- Discovery uses filename and text patterns, not full build execution. It
+  cannot reliably discover arbitrary programs, generated pins or downloads
+  internal to third-party tools. Report additional gaps found manually.
+
+A small model can invoke the same skill and relay the JSON; no model is required
 for green runs. Use a restricted worker with disposable or project-private
 HOME and caches, no production secrets, and isolated builds. Candidate code
 can execute during Gradle resolution; environment filtering and worktrees
@@ -215,7 +216,8 @@ check never counts as success. GitHub retries append commits to one PR;
 an empty batch closes it. Only a green candidate can merge.
 
 Private state lives in `$(git rev-parse --git-common-dir)/dependency-update/`
-with one writer across worktrees. Keep `history.json`; each run has a plan,
+with one writer across worktrees. `report` is the subdirectory name.
+Keep `history.json`; each run has a plan,
 summary and numbered attempts with graph evidence, logs and decisions as
 available. Inspect `error.log` on blocked runs. Expire old reports, merged
 branches and build caches per local retention policy. Do not commit logs.
@@ -226,9 +228,10 @@ branches and build caches per local retention policy. Do not commit logs.
    pins and lock format. Define version/time sources separately. Never use
    an arbitrary tag, build date, commit author date or first observation as
    release evidence. Defer unknowns. Never send private names to public APIs.
-2. Implement a `scan` adapter yielding unique IDs, current locked versions
-   and precise edit locations. Register discovery in `registry.py` and
-   selection in `update.plan`. Replace numeric comparison for other version
+2. Add detection in `sources.py`, including warnings for unsupported forms.
+   Implement a `scan` adapter yielding unique IDs, current locked versions
+   and precise edit locations. Register it in `update.plan_local` and
+   add release discovery in `registry.py`. Replace numeric comparison for other version
    schemes. Keep alignment, cooldown and audit decisions in the runner.
 3. Register `apply` in `update.resolve` (route explicitly, don't let a new
    kind fall into Gradle). Resolve in isolation without scripts where possible.
@@ -239,5 +242,4 @@ branches and build caches per local retention policy. Do not commit logs.
 4. Test highest-too-young with an older eligible release, inclusive cutoff,
    missing timestamps, tampered bytes, hidden transitives, incompatible groups,
    replay after exclusion and real clean builds. Compare against native tooling.
-   Promote reviewed adapter and tests to bootstrap, preserving per-project
-   policy. Keep unsupported surfaces explicit until validated.
+   Keep project policy separate. Report unsupported inputs until validated.

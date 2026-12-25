@@ -38,7 +38,6 @@
     "timeout": 3600
   },
   "investigator": {
-    "model": "openai/gpt-6.3-astra",
     "sources": [".github/workflows/build.yml", "docs/user/Dockerfile", "src/test/java/**/PostgresTestContainer.java", "build.gradle.kts", "settings.gradle.kts", "ui/package.json", "docs/user/package.json", "src/main/**/*.kt", "src/test/**/*.kt", "ui/src/**/*.ts", "ui/src/**/*.tsx"],
     "editable": [
       "src/main/kotlin/io/orangebuffalo/renalo/ai/*.kt",

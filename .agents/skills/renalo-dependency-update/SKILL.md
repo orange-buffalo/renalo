@@ -67,6 +67,10 @@ Inspect at least:
 - `.github/workflows/**` for pinned GitHub Actions, runtime versions, and images.
 - All other `package.json`, lockfiles, Gradle files, Dockerfiles, workflow files, and explicit version strings found by repository search.
 
+Run `python3 -B .opencode/skills/dependency-update/update.py inventory` offline.
+Report every `extensionsNeeded` location, `unknownSources` ID from the live
+scan and additional uncovered source to the user, even when nothing updates.
+Identify the adapter or policy change needed so the user can schedule it.
 Record current versions before editing. Include Java, Bun, and other tool versions only when they are actually pinned by the repository.
 
 ## 3. Discover Stable Updates

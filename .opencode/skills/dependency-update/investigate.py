@@ -59,6 +59,8 @@ def apply_edits(root, decision, editable):
 
 
 def diagnose(root, folder, config, active, fixed, sources, editable):
+    model = config.get("model") or os.environ.get("DEPENDENCY_UPDATE_MODEL")
+    require(model, "set DEPENDENCY_UPDATE_MODEL to a provider/model for investigation")
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         permissions = [{"action": "*", "resource": "*", "effect": "deny"}]
@@ -87,7 +89,7 @@ def diagnose(root, folder, config, active, fixed, sources, editable):
         with (folder / "diagnosis.log").open("w") as err:
             raw = subprocess.check_output(
                 ["opencode", "run", "--standalone", "--agent", "deps-review",
-                 "--model", config["model"], "--format", "json", PROMPT],
+                 "--model", model, "--format", "json", PROMPT],
                 cwd=work, env=env, timeout=600, stderr=err, text=True)
         events = [json.loads(line) for line in raw.splitlines() if line.strip()]
         require(not any(e["type"] == "error" for e in events), "investigator failed")
