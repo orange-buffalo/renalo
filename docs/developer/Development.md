@@ -6,10 +6,25 @@ Renalo uses Kotlin and Micronaut on Java 25, PostgreSQL for persistence, React 1
 
 ## Prerequisites
 
-- Java 25. Gradle can provision the configured Java toolchain automatically.
+- [SDKMAN!](https://sdkman.io/install/) for the project's Temurin JDK.
 - Bun 1.3 or newer.
 - Docker for Testcontainers and container-image builds.
 - PostgreSQL when running the application outside tests.
+
+## Select the project JDK
+
+From the repository root, install the candidate pinned in `.sdkmanrc` and activate it:
+
+```bash
+sdk env install
+sdk env
+./gradlew javaToolchains
+```
+
+Run `sdk env` in each new shell. Repeat the install step when the pin changes.
+Set your IDE's Gradle JVM to the same JDK. Gradle checks the running JVM against
+`.sdkmanrc` and uses it for Java and Kotlin without downloading a toolchain.
+CI activates the same candidate.
 
 ## Local Application Configuration
 

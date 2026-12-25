@@ -1,5 +1,6 @@
 """Literal GitHub Actions, Linux x64 tools and Docker Hub digest pins."""
 import functools
+import http.client
 import json
 import re
 import urllib.parse
@@ -11,11 +12,17 @@ KINDS = {"action", "tool", "image"}
 HUB = "https://hub.docker.com/v2/repositories"
 SEMVER = r"\d+\.\d+\.\d+"
 JDK = r"\d+\.\d+\.\d+(?:\.\d+)?\+\d+"
+SDK = r"\d+(?:\.\d+){0,3}(?:\+\d+)?-tem"
+CATALOG = "https://api.sdkman.io/2/candidates/java/linuxx64/versions/list?current=&installed="
 SHA = r"[0-9a-f]{40}"
 DIGEST = r"sha256:[0-9a-f]{64}"
 
 
 def version(text):
+    if text.endswith("-tem"):
+        release, _, build = text[:-4].partition("+")
+        parts = numeric(release)
+        return (parts + (0,) * (4 - len(parts)), int(build or 0))
     if "+" in text:
         release, build = text.split("+")
         return (numeric(release), int(build))
@@ -26,6 +33,47 @@ def single(pattern, text, label):
     matches = list(re.finditer(pattern, text, re.M))
     require(len(matches) == 1, f"expected one literal {label} pin")
     return matches[0]
+
+
+def sdkman_pin(text):
+    lines = [s for s in text.splitlines() if re.match(r"^\s*java\s*=", s)]
+    require(len(lines) == 1 and re.fullmatch(rf"java={SDK}", lines[0]),
+            "expected one literal java=<version>-tem in .sdkmanrc")
+    candidate = lines[0].split("=")[1]
+    return dict(id="tool:java", kind="tool", name="java", sdkman=True,
+                major=re.match(r"\d+", candidate)[0], current=candidate,
+                pinned=candidate, paths=[".sdkmanrc"])
+
+
+def broker(candidate):
+    # Inspect the redirect only. Never follow it to GitHub anonymously.
+    conn = http.client.HTTPSConnection("broker.sdkman.io", timeout=25)
+    try:
+        conn.request("GET", f"/download/java/{candidate}/linuxx64")
+        response = conn.getresponse()
+        require(response.status in (302, 307), "missing SDKMAN download")
+        return response.getheader("Location")
+    except http.client.HTTPException as exc:
+        raise ValueError("invalid SDKMAN broker response") from exc
+    finally:
+        conn.close()
+
+
+def sdkman_release(major):
+    candidates = [line.split("|")[-1].strip() for line in request(CATALOG).decode().splitlines()
+                  if "|" in line]
+    stable = {v for v in candidates if re.fullmatch(SDK, v) and re.match(r"\d+", v)[0] == major}
+    require(stable, "no SDKMAN Temurin candidate for Java " + major)
+    best = max(map(version, stable))
+    matches = [v for v in stable if version(v) == best]
+    require(len(matches) == 1, "ambiguous SDKMAN candidate")
+    candidate = matches[0]
+    release = tool("java", major, archive_pin=False)
+    target = version(release["latest"] + "-tem")
+    require(best[0] == target[0] and ("+" not in candidate or best == target)
+            and broker(candidate) == release["source"], "SDKMAN does not serve the latest Temurin build")
+    return dict(latest=candidate, identity=candidate, alignment=release["latest"],
+                published=release["published"], source=release["source"])
 
 
 def workflow(path, text, config):
@@ -97,6 +145,11 @@ def scan(root, config):
         return source.read_text()
 
     found = {}
+    if config.get("sdkman"):
+        require(config["sdkman"] is True and "java" not in config
+                and "actions/setup-java" not in config.get("actions", []),
+                "use .sdkmanrc as the only Java pin")
+        found["tool:java"] = sdkman_pin(read(".sdkmanrc"))
     for path in config.get("workflows", []):
         for item in workflow(path, read(path), config):
             old = found.setdefault(item["id"], item)
@@ -150,7 +203,7 @@ def bun_url(v):
 
 
 @functools.cache
-def tool(key, major=None):
+def tool(key, major=None, archive_pin=True):
     if key == "bun":
         _, latest, dates, _ = npm("bun")
         row = json.loads(api("repos/oven-sh/bun/releases/latest"))
@@ -170,9 +223,12 @@ def tool(key, major=None):
         url = jdk_url(latest)
         published = timestamp(row["published_at"])
     assets = [a for a in row["assets"] if a["browser_download_url"] == url and a["state"] == "uploaded"]
-    require(len(assets) == 1 and re.fullmatch(DIGEST, assets[0]["digest"]), "missing tool checksum")
-    return dict(latest=latest, source=url, identity=assets[0]["digest"],
-                published=utc(max(published, timestamp(assets[0]["updated_at"]))))
+    require(len(assets) == 1, "missing or ambiguous tool asset")
+    result = dict(latest=latest, source=url, published=utc(max(published, timestamp(assets[0]["updated_at"]))))
+    if archive_pin:
+        require(re.fullmatch(DIGEST, assets[0]["digest"]), "missing tool checksum")
+        result["identity"] = assets[0]["digest"]
+    return result
 
 
 def hub_latest(base, name, suffix):
@@ -198,7 +254,7 @@ def docker(item):
     if name == "oven/bun":
         latest = tool("bun")["latest"]
     elif name == "eclipse-temurin":
-        latest = tool("java", item["current"].split(".")[0])["latest"]
+        latest = tool("java", item["current"].split(".")[0], archive_pin=False)["latest"]
     else:
         latest = hub_latest(base, name, suffix)
     tag = latest.replace("+", "_") + suffix
@@ -210,6 +266,8 @@ def docker(item):
 
 
 def discover(item):
+    if item.get("sdkman"):
+        return sdkman_release(item["major"])
     if item["kind"] == "action":
         return action(item)
     if item["kind"] == "image":
@@ -261,7 +319,10 @@ def change(text, item):
         require(text.count(before) == 1, f"stale pin: {name}")
         text = text.replace(before, after)
 
-    if item["kind"] == "action":
+    if item.get("sdkman"):
+        require(sdkman_pin(text)["current"] == old, "stale SDKMAN pin")
+        text = re.sub(rf"^java={re.escape(old)}$", "java=" + new, text, flags=re.M)
+    elif item["kind"] == "action":
         before = (pin + " # " if pin else "") + "v" + old
         text, count = re.subn(rf"^( *(?:- +)?uses: +){re.escape(name+'@'+before)}$",
                               rf"\g<1>{name}@{target} # v{new}", text, flags=re.M)

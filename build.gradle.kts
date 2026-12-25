@@ -26,7 +26,7 @@ allprojects {
     version = ver
 }
 
-val javaVersion = 25
+val javaVersion = Runtime.version().feature()
 
 micronaut {
     version("5.2.6")
@@ -183,7 +183,7 @@ tasks.withType<Test>().configureEach {
 
 jib {
     from {
-        image = "eclipse-temurin:25.0.5_8-jre@sha256:a640968ae55027b322cedd5f8228b01a84baff0b9e9360e47601c6a111ba1699"
+        image = "eclipse-temurin:25.0.5.1_2-jre@sha256:daac5882d913911e9e6a8636545b89fa774963a97a2f18f57825d288246ff15a"
     }
     to {
         image = "ghcr.io/orange-buffalo/renalo:${project.version}"

@@ -106,6 +106,49 @@ sources. Check in `.agents/dependencies.json` alongside the skill:
   outside Gradle/Bun resolution aren't in these graphs. Track them manually
   until supported. No independent churn of transitive versions.
 
+## SDKMAN
+
+For Java and JVM builds, commit one `java=<exact-candidate>-tem` line in
+the root `.sdkmanrc`. Use the approved Java major, not a floating alias.
+Run `sdk env install` when missing, then `sdk env` in each shell. Configure
+the IDE to use that same JDK. For Gradle remove Foojay and competing daemon
+JVM pins. Set these in `gradle.properties`:
+
+```properties
+org.gradle.java.installations.auto-download=false
+org.gradle.java.installations.auto-detect=false
+org.gradle.java.installations.fromEnv=JAVA_HOME
+```
+
+Check the running JVM against `.sdkmanrc` (including build when given);
+fail early with `sdk env` instructions on mismatch. Derive Java and Kotlin
+toolchains from that JDK. Preserve intentional lower bytecode targets.
+In GitHub Actions replace separate Java setup, archive and checksum steps
+with the following after checkout and before Gradle:
+
+```yaml
+- name: Activate project JDK
+  shell: bash
+  run: |
+    curl -fsSL 'https://get.sdkman.io?ci=true' | bash
+    source "$HOME/.sdkman/bin/sdkman-init.sh"
+    sdk env install
+    sdk env
+    echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+    echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+```
+
+Set `delivery.sdkman` to `true` and remove `delivery.java` and the
+`actions/setup-java` allowlist entry. `tool:java` follows the major in
+`.sdkmanrc`. Only exact Temurin candidates on Linux x64 are supported.
+Compare the highest stable candidate with the highest stable Adoptium
+release using the SDKMAN broker redirect, without following it. Cool the
+later of release publication and exact JDK asset update. Defer mismatches.
+Group the normalized upstream version with any corresponding JRE image.
+Only `.sdkmanrc` changes for the JDK. The SDKMAN installer itself is a
+separate unpinned download. Local runner builds require the selected JDK
+already installed, including the new candidate for a local post-update gate.
+
 ## Actions, Linux x64 tools and Docker Hub
 
 Add `delivery` to the policy, e.g.:
@@ -114,8 +157,8 @@ Add `delivery` to the policy, e.g.:
 {
   "delivery": {
     "workflows": [".github/workflows/build.yml"],
-    "actions": ["actions/checkout", "actions/setup-java", "oven-sh/setup-bun"],
-    "java": 25,
+    "actions": ["actions/checkout", "oven-sh/setup-bun"],
+    "sdkman": true,
     "images": [
       {"path":"Dockerfile", "name":"oven/bun"},
       {"path":"build.gradle.kts", "name":"eclipse-temurin", "suffix":"-jre"},
@@ -134,7 +177,8 @@ Add `delivery` to the policy, e.g.:
   This catches observed moves, not moves between scans. A pinned SHA that
   changes at the same version requires investigation. Eligible updates and
   tag conversions always write the full SHA. GitHub API quota failures block.
-- Tool steps assume hosted x64 Ubuntu with AVX2, six-space `- uses:` lines,
+- Bun and legacy non-SDKMAN Java archive steps assume hosted x64 Ubuntu
+  with AVX2, six-space `- uses:` lines,
   double-quoted `bun-version` and `java-version`, `distribution: temurin` or
   the runner's `jdkfile` block. Take the latest stable Temurin patch/build
   within the declared Java language line (including security releases with

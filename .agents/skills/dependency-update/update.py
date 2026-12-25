@@ -52,13 +52,20 @@ def checkout(base):
             git("worktree", "remove", "--force", str(tree))
 
 
-def builder(cache, folder):
+def builder(cache, folder, sdkman_root=None):
     def run(args, cwd, extra):
         env = {k: os.environ[k] for k in ("PATH", "LANG", "JAVA_HOME", "TMPDIR",
                                          "GRADLE_RO_DEP_CACHE") if k in os.environ}
         env.update(HOME=str(cache), GRADLE_USER_HOME=str(cache / "gradle"),
                    JAVA_TOOL_OPTIONS="-Duser.home=" + str(cache),
                    BUN_INSTALL_CACHE_DIR=str(cache / "bun"), **extra)
+        if sdkman_root is not None:
+            candidate = pins.sdkman_pin((sdkman_root / ".sdkmanrc").read_text())["current"]
+            sdk = Path(os.environ.get("SDKMAN_DIR", Path.home() / ".sdkman"))
+            home = Path(os.environ.get("SDKMAN_CANDIDATES_DIR", sdk / "candidates")) / "java" / candidate
+            require(home.is_absolute() and (home / "bin/java").is_file(),
+                    f"install SDKMAN java {candidate} before local verification")
+            env.update(JAVA_HOME=str(home), PATH=str(home / "bin") + os.pathsep + env["PATH"])
         if args[0] == "./gradlew":
             gradle.seed_distribution(cwd, cache / "gradle")
         with (folder / "build.log").open("a") as log:
@@ -127,7 +134,7 @@ def plan(root, policy, cutoff, history, report):
         seen.update(ids)
         members = [i for i in items if i["id"] in ids]
         if any(i["status"] not in ("ready", "current") for i in members) or len({
-                i.get("latest") for i in members}) != 1:
+                i.get("alignment", i.get("latest")) for i in members}) != 1:
             for i in members:
                 if i["status"] == "ready":
                     i.update(status="audit", reason="alignment group blocked")
@@ -205,7 +212,7 @@ def workflow(mode, policy, state, folder, report):
     gate, base = policy["gate"], policy["base"]
     require(gate["type"] in ("github", "local"), "configure a build gate")
     delivery = policy.get("delivery", {})
-    if (gate["type"] == "github" or delivery.get("workflows") or "gradle" in policy
+    if (gate["type"] == "github" or delivery.get("workflows") or delivery.get("sdkman") or "gradle" in policy
             or any(i["name"] in ("oven/bun", "eclipse-temurin") for i in delivery.get("images", []))):
         gh_client.authenticate()
     branch = "chore/deps-" + folder.name
@@ -250,8 +257,8 @@ def workflow(mode, policy, state, folder, report):
         report["attempts"] += 1
         attempt = folder / str(report["attempts"])
         attempt.mkdir()
-        run = builder(state / "build-home", attempt)
         with checkout(sha) as root:
+            run = builder(state / "build-home", attempt, root if delivery.get("sdkman") else None)
             report["active"] = [i["id"] for i in active]
             save(folder / "summary.json", report)
             try:

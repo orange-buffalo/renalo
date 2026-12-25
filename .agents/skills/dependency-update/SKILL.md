@@ -44,6 +44,16 @@ for isolated resolution without publishing. For setup see `SETUP.md`.
   against the same cutoff and baseline integrity. Defer unverifiable changes.
   Install frozen, run the project's checks and report evidence and gaps.
 
+### Java builds
+
+Use SDKMAN with a single root `.sdkmanrc` Temurin pin. Run `sdk env install`
+when needed and `sdk env` before building. Use that JDK for Gradle and CI.
+Follow the SDKMAN section of `SETUP.md` for setup and migration. For updates
+check the highest stable build on the pinned Java line against the SDKMAN
+catalogue and broker, Adoptium release and exact asset dates. Apply the same
+cooldown and keep grouped runtime images aligned. Preserve explicit project
+overrides and report unsupported candidates. Never add a second CI JDK pin.
+
 ### Manual dependency branch
 
 Use this procedure when a manual update needs a dedicated branch. It does
@@ -100,13 +110,15 @@ outcome, retained versions and any unresolved risks.
 
 ## Renalo policy
 
-Use Java 25, the Gradle wrapper, Bun 1.3+, Git and authenticated `gh`.
+Use the SDKMAN Temurin 25 pin in `.sdkmanrc`, the Gradle wrapper, Bun 1.3+,
+Git and authenticated `gh`. Keep the Jib Temurin JRE image on the matching
+upstream build. Activate the selected JDK before running Gradle.
 Keep documentation on TypeScript 6. Review PostgreSQL major migrations in
 the installation guide's Compose example manually.
 
 The automated policy in `.agents/dependencies.json` covers Gradle plugins,
-wrapper and JVM dependencies, both Bun graphs, GitHub Actions, Bun and Temurin
-25 archives and Docker Hub digests. The runner may commit bounded mechanical
+wrapper and JVM dependencies, both Bun graphs, GitHub Actions, Bun, the SDKMAN
+Java candidate and Docker Hub digests. The runner may commit bounded mechanical
 fixes and exclude incompatible updates.
 
 ### Full manual Renalo update
@@ -135,7 +147,7 @@ require `git merge-base --is-ancestor HEAD origin/main` before fast-forwarding.
 
 #### 2. Check coverage and releases
 
-Inspect `build.gradle.kts`, `settings.gradle.kts`, `gradle.properties`,
+Inspect `.sdkmanrc`, `build.gradle.kts`, `settings.gradle.kts`, `gradle.properties`,
 `gradle/wrapper/gradle-wrapper.properties`, both `package.json` and `bun.lock`
 pairs in `ui/` and `docs/user/`, `docs/user/Dockerfile` and `.github/workflows/`.
 Search for additional manifests, lockfiles, build files, images and explicit

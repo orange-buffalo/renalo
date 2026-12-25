@@ -52,6 +52,8 @@ def inputs(policy):
         paths.add(gradle.WRAPPER)
     delivery = policy.get("delivery", {})
     paths.update(delivery.get("workflows", []))
+    if delivery.get("sdkman"):
+        paths.add(".sdkmanrc")
     return paths
 
 
@@ -106,6 +108,8 @@ def inspect(root, files, policy, report):
             def gap(label):
                 record(report, path, label, number)
 
+            if path == ".sdkmanrc" and not re.fullmatch(rf"java={pins.SDK}", raw):
+                gap("unsupported SDKMAN entry")
             if workflow:
                 if re.match(r"(?:-\s+)?uses\s*:", line):
                     match = re.search(r"uses: +([\w.-]+/[\w.-]+)(?:/[\w.-]+)*@"

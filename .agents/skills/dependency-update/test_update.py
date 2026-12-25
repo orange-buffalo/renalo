@@ -20,6 +20,54 @@ import update
 
 
 class Gates(unittest.TestCase):
+    def test_sdkman_cools_exact_temurin_asset_and_round_trips_candidate(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        rc = root / ".sdkmanrc"
+        config = {"sdkman": True}
+        text = "# java=25.0.4-tem\njava=25.0.5.0+8-tem\nmaven=3.9.9\n"
+        rc.write_text(text)
+        latest = "25.0.5.1+2"
+        url = pins.jdk_url(latest)
+        catalogue = b" | 26.0.1-tem\n | 25.0.5.1+2-tem\n | 25.0.5.0+8-tem\n | 25.0.6-ea-tem\n"
+        release = dict(tag_name="jdk-" + latest, draft=False, prerelease=False,
+                       published_at=registry.utc(5), assets=[dict(browser_download_url=url,
+                       state="uploaded", updated_at=registry.utc(30))])
+        self.addCleanup(pins.tool.cache_clear)
+        with patch.object(pins, "request", return_value=catalogue), \
+                patch.object(pins, "api", side_effect=map(json.dumps, [[{"name": "jdk-" + latest}], release])), \
+                patch.object(pins, "broker", return_value=url) as broker:
+            def check(cutoff):
+                item, = pins.scan(root, config)
+                return registry.decide(item, cutoff, {})
+            self.assertEqual("cooling", check(29)["status"])
+            row = check(30)
+            self.assertEqual("ready", row["status"])
+            self.assertEqual(latest, row["alignment"])
+            self.assertEqual({".sdkmanrc"}, pins.apply(root, [row], config, 30))
+            self.assertEqual(text.replace("25.0.5.0+8", latest), rc.read_text())
+            self.assertEqual("current", check(30)["status"])
+            broker.assert_called_with(latest + "-tem")
+            broker.return_value = pins.jdk_url("25.0.5+8")
+            self.assertEqual("unknown", check(30)["status"])
+        for bad in (text + "java=25.0.4-tem\n", "java=25.0.5-amzn", "java=latest"):
+            rc.write_text(bad)
+            with self.assertRaisesRegex(ValueError, "literal java"):
+                list(pins.scan(root, config))
+
+    def test_builder_uses_worktree_sdkman_jdk_and_never_falls_back(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / ".sdkmanrc").write_text("java=25.0.4-tem\n")
+        home = root / "java/25.0.4-tem"
+        (home / "bin").mkdir(parents=True)
+        (home / "bin/java").touch()
+        with patch.dict(os.environ, SDKMAN_CANDIDATES_DIR=str(root)):
+            run = update.builder(root, root, root)
+            run(["sh", "-c", 'echo "$JAVA_HOME ${PATH%%:*}"'], root, {})
+            self.assertEqual(f"{home} {home}/bin\n", (root / "build.log").read_text())
+            (root / ".sdkmanrc").write_text("java=25.0.5.1+2-tem\n")
+            with self.assertRaisesRegex(ValueError, "install SDKMAN"):
+                run(["true"], root, {})
+
     def test_gh_required_before_any_lookup(self):
         self.addCleanup(gh_client.authenticate.cache_clear)
         for mode in ("scan", "verify", "run"):
@@ -256,6 +304,22 @@ class Workflow(unittest.TestCase):
             status = update.workflow("verify", self.policy, self.folder.parent, self.folder, self.report)
         self.assertEqual(status, "no-updates")
         self.assertEqual([g["line"] for g in self.report["extensionsNeeded"]], [3])
+
+    def test_sdkman_inventory_and_image_alignment(self):
+        Path(".sdkmanrc").write_text("java=25.0.4-tem\nmaven=3.9.9\n")
+        Path("Dockerfile").write_text("FROM eclipse-temurin:25.0.4_7-jre@sha256:" + "a" * 64 + "\n")
+        policy = dict(gate=self.policy["gate"],
+                      delivery=dict(sdkman=True, images=[dict(name="eclipse-temurin", path="Dockerfile",
+                                                              suffix="-jre")]),
+                      groups=[["tool:java", "image:eclipse-temurin-jre"]])
+        for image, expected in [("25.0.5+8", "ready"), ("25.0.5+7", "audit")]:
+            report = {}
+            with patch.object(pins, "sdkman_release", return_value=dict(
+                    latest="25.0.5.0+8-tem", alignment="25.0.5+8", published=registry.utc(5))), \
+                    patch.object(pins, "docker", return_value=dict(latest=image, published=registry.utc(5))):
+                items = update.plan(Path.cwd(), policy, 10, self.folder / "history.json", report)
+            self.assertEqual([expected, expected], [i["status"] for i in items])
+            self.assertEqual([2], [gap["line"] for gap in report["extensionsNeeded"]])
 
     def test_missing_evidence_is_reported_without_exposing_registry_errors(self):
         Path("Dockerfile").write_text("FROM base:1.0.0@sha256:" + "a" * 64 + "\n")

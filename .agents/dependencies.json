@@ -5,8 +5,8 @@
   "bun": ["docs/user", "ui"],
   "delivery": {
     "workflows": [".github/workflows/build.yml"],
-    "actions": ["actions/checkout", "oven-sh/setup-bun", "actions/setup-java", "gradle/actions", "actions/upload-artifact", "docker/login-action"],
-    "java": 25,
+    "actions": ["actions/checkout", "oven-sh/setup-bun", "gradle/actions", "actions/upload-artifact", "docker/login-action"],
+    "sdkman": true,
     "images": [
       {"path": "build.gradle.kts", "name": "eclipse-temurin", "suffix": "-jre"},
       {"path": "docs/user/Dockerfile", "name": "oven/bun"},

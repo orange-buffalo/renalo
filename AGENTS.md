@@ -4,7 +4,7 @@
 
 - Java package root is `io.orangebuffalo.renalo`.
 - Gradle group is `io.orange-buffalo`.
-- Use Java 25.
+- Use the Temurin 25 candidate pinned in `.sdkmanrc`. Run `sdk env install` if missing, then `sdk env` from the repository root before using Gradle. Keep the Jib runtime image aligned with that JDK.
 - Do not run the full test suite by default. Verify changes with the smallest relevant Gradle `test` selection.
 - Keep this `AGENTS.md` file up to date while working. Add durable, cross-task knowledge such as general approach, architecture decisions, shared UI patterns, testing conventions, and recurring implementation rules. Do not store task-specific notes, temporary findings, or one-off context here.
 
