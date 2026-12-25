@@ -4,7 +4,8 @@ import re
 import time
 
 import gh_client
-from registry import require
+from progress import event
+from registry import require, utc
 
 
 def fetch(repo, base, run):
@@ -14,6 +15,22 @@ def fetch(repo, base, run):
         require(url in ("https://github.com/" + repo, "git@github.com:" + repo),
                 "unexpected origin")
     gh_client.transport(repo, "fetch", "--no-tags", "refs/heads/" + base)
+
+
+def check_progress(pr, required):
+    checks = []
+    for check in pr["statusCheckRollup"]:
+        if check["__typename"] == "CheckRun":
+            name = check["workflowName"] + "/" + check["name"]
+            row = dict(name=name, state=check.get("conclusion") or check["status"])
+            match = re.search(r"/actions/runs/(\d+)", check.get("detailsUrl") or "")
+            if match:
+                row["run"] = match[1]
+            checks.append(row)
+        elif check["__typename"] == "StatusContext":
+            checks.append(dict(context=check.get("context"), state=check["state"]))
+    missing = sorted(set(required) - {c.get("name") for c in checks})
+    return dict(checks=checks, missing=missing, mergeState=pr["mergeStateStatus"])
 
 
 def verdict(pr, required):
@@ -82,13 +99,18 @@ class PullRequest:
                     "unexpected PR URL")
 
     def wait(self, head, folder):
-        end = time.monotonic() + self.policy.get("timeout", 3600)
+        timeout = self.policy.get("timeout", 3600)
+        end = time.monotonic() + timeout
+        deadline = utc(time.time() + timeout)
         while time.monotonic() < end:
             pr = self.view(head)
+            event("GitHub checks", deadline=deadline, pollSeconds=20,
+                  **check_progress(pr, self.policy["required"]))
             failures = verdict(pr, self.policy["required"])
             if failures is not None:
                 if failures:
                     for run_id in failures:
+                        event("verify failed CI run and collect logs", run=run_id)
                         details = json.loads(self.gh("api", f"repos/{self.repo}/actions/runs/{run_id}"))
                         require(details["event"] == "pull_request" and details["head_sha"] == head,
                                 "logs from a different run")

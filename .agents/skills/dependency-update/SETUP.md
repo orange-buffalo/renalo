@@ -63,13 +63,11 @@ sources. Check in `.agents/dependencies.json` alongside the skill:
   `"gate":{"type":"local","commands":[["./gradlew","--dependency-verification","strict","build"]]}`.
   Each argv array runs at the candidate root; include **all** project checks.
   Use a dedicated clean checkout of the base. Success fast-forwards locally.
-- For failure investigation, put OpenCode V2 on PATH and set
-  `DEPENDENCY_UPDATE_MODEL` to an available `provider/model` ID and the
-  corresponding `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in the scheduler's
-  environment. An explicit `investigator.model` overrides the variable.
-  A missing model stops diagnosis. Green runs need neither. Investigation runs
-  standalone with a disposable home. `sources` and `editable` are Git
-  pathspecs for tracked text only. The investigator sees selected files,
+- Failure investigation is a caller responsibility. The runner needs no
+  model credentials or agent runtime. Remove obsolete `investigator.model`
+  settings; choose the reviewer in the orchestrating agent instead.
+  `sources` and `editable` are Git pathspecs for tracked text only.
+  The private evidence directory contains selected files,
   update IDs and a redacted log tail (up to 96 KB); use only material suitable
   for the provider. `editable: []` means exclusion or stop only. Allow only
   narrow, non-sensitive production source paths for single-identifier import
@@ -260,7 +258,25 @@ the working directory, PATH, Git/gh identity and credentials in the job:
 python3 -B .agents/skills/dependency-update/update.py run
 ```
 
-Send stdout to the scheduler's notification channel **even on success**.
+The runner writes milestone JSON lines to stderr and one summary per command
+to stdout. Send stdout to the scheduler's notification channel **even on success**.
+Schedule an agent following `SKILL.md` for automatic investigation. A plain
+command also works: it stops on a failure requiring a decision. Do not
+configure retry-on-error. Exit 2 with JSON `status: investigation-required`
+is a handoff, not a crash. The process exits, releasing the lock and worktree.
+Give the investigator only the named `evidence` directory relative to private
+state. Send one decision as specified in `SKILL.md`:
+
+```sh
+python3 -B .agents/skills/dependency-update/update.py resume <request> < decision.json
+```
+
+Keep the decision outside the checkout. A human can supply the same JSON.
+The request binds a single report and attempt. Resume only the latest pending
+request, before another command creates a new report. Use `status` to check.
+Resume verifies the base and published PR head, reuses the original plan,
+cutoff and previous decisions, then rebuilds from scratch. A changed base,
+invalid decision or `stop` blocks advancement. `blocked` exits 1.
 When `notice` appears, schedule a coverage review:
 
 - `extensionsNeeded` identifies files, source types and line numbers where
@@ -274,8 +290,7 @@ When `notice` appears, schedule a coverage review:
   cannot reliably discover arbitrary programs, generated pins or downloads
   internal to third-party tools. Report additional gaps found manually.
 
-A small model can invoke the same skill and relay the JSON; no model is required
-for green runs. Use a restricted worker with disposable or project-private
+Use a restricted worker with disposable or project-private
 HOME and caches, no production secrets, and isolated builds. Candidate code
 can execute during Gradle resolution; environment filtering and worktrees
 are not a security sandbox.
@@ -288,7 +303,7 @@ three distinct observed cooling releases by default, `attention` flags a
 manual audit until eligible or current. Consecutive polls don't inflate
 the count. To keep a package on manual review, add its ID to `manual`.
 
-Every failed build gets a fresh diagnosis. At most one fix per active ID;
+Every failed build requires a fresh diagnosis. At most one fix per active ID;
 otherwise exclude the attributed ID/group for this run and replay remaining
 changes from base. Resolution failures permit exclusion only. An uncertain
 diagnosis, invalid response or infrastructure error stops the run. A failed
@@ -301,6 +316,25 @@ Keep `history.json`; each run has a plan,
 summary and numbered attempts with graph evidence, logs and decisions as
 available. Inspect `error.log` on blocked runs. Expire old reports, merged
 branches and build caches per local retention policy. Do not commit logs.
+
+### Live observation
+
+From any checkout of this repository, `python3 -B .agents/skills/dependency-update/update.py status`
+reads the latest private snapshot without taking the writer lock, contacting
+registries or changing history. `status --after <cursor>` waits up to 30s for
+another event. `no-record` means no instrumented run has started. Match the
+report ID and mode; the latest snapshot may predate a new launch. `running`
+means the writer is present; `interrupted` means it exited without recording
+an outcome. In the latter case timings stop at the last observation, and the
+PR may have changed independently. Check GitHub before deciding what happened.
+
+`phaseSeconds` measures the current step; `lastObservationSecondsAgo` measures
+freshness. Repeated identical CI responses refresh only the observation.
+`events` covers the last 12 transitions, filtered by cursor. `build` and
+`ageChecks` show file size and modification age, not log contents. A quiet
+build can still be working. `head` is the last published commit; during a
+rebuild the candidate may differ. Check the run ID against that head before
+reporting a live CI step. Timeouts are limits, not estimated finish times.
 
 ## Adding another ecosystem
 

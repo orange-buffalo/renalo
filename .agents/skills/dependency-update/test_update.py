@@ -1,5 +1,6 @@
 """Offline behavioral checks. All Git writes go to disposable repositories."""
-from contextlib import chdir
+from contextlib import chdir, redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import github
 import gradle
 import investigate
 import pins
+import progress
 import registry
 import sources
 import update
@@ -261,9 +263,64 @@ class Workflow(unittest.TestCase):
         self.enterContext(patch.object(update, "resolve", side_effect=resolve))
 
     def perform(self, responses):
-        with patch.object(update, "plan", return_value=self.items), \
-                patch.object(investigate, "diagnose", side_effect=responses):
-            return update.workflow("run", self.policy, self.folder.parent, self.folder, self.report)
+        with patch.object(update, "plan", return_value=self.items) as plan:
+            status = update.workflow("run", self.policy, self.folder.parent, self.folder, self.report)
+            for response in responses:
+                self.assertEqual(status, "investigation-required")
+                self.assertEqual(update.git("worktree", "list").count("\n"), 0)
+                status = update.workflow("run", self.policy, self.folder.parent, self.folder, self.report,
+                                         response)
+            plan.assert_called_once()
+            return status
+
+    def test_script_exits_for_native_investigation_then_consumes_one_response(self):
+        # No model, session service or live registry. Exercise the real CLI handoff.
+        state = self.root / ".git/dependency-update"
+        folder = state / "sample"
+        folder.mkdir(parents=True)
+        report = dict(report="sample", mode="run")
+        with patch.object(update, "plan", return_value=self.items[:1]), \
+                redirect_stderr(io.StringIO()), progress.recording(folder, report):
+            with patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(update.perform("run", state, folder, report), 2)
+                result = json.loads(output.getvalue())
+        pending = self.status()
+        self.assertEqual(pending["status"], "investigation-required")
+        self.assertEqual(result["request"], "sample:1")
+        evidence = state / result["evidence"]
+        self.assertIn("AssertionError", (evidence / "failure.txt").read_text())
+        self.assertEqual((evidence / "source/src.kt").read_text(), "lib.old()\n")
+        self.assertNotIn("AssertionError", json.dumps(pending))
+        self.assertEqual(update.git("rev-parse", "HEAD"), self.base)
+
+        def resume(request):
+            return subprocess.run([sys.executable, "-B", str(Path(update.__file__).resolve()),
+                                   "resume", request], capture_output=True, text=True, timeout=5,
+                                  input=json.dumps(dict(action="exclude", id="A", reason="migration")))
+
+        self.assertNotEqual(resume("sample:2").returncode, 0)
+        self.assertEqual(self.status()["cursor"], pending["cursor"])
+        done = resume(result["request"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["status"], "excluded")
+        final = self.status("--after", pending["cursor"])
+        self.assertEqual(final["lastDecision"]["dependency"], "A")
+        self.assertEqual(final["started"], pending["started"])
+        self.assertNotEqual(resume(result["request"]).returncode, 0)
+
+    def test_resolution_failure_redacts_evidence_and_forbids_fixes(self):
+        with patch.object(update, "resolve", side_effect=ValueError("token=hidden")):
+            with self.assertRaisesRegex(ValueError, "invalid or repeated fix"):
+                self.perform([dict(action="fix", id="A", reason="rename", edits=[])])
+        self.assertEqual(self.report["failure"], "resolution")
+        self.assertNotIn("hidden", (self.folder / "1/evidence/failure.txt").read_text())
+
+    def test_resume_rejects_advanced_base(self):
+        self.assertEqual(self.perform([]), "investigation-required")
+        update.git("commit", "--allow-empty", "-qm", "advance")
+        with self.assertRaisesRegex(ValueError, "base advanced"):
+            update.workflow("run", self.policy, self.folder.parent, self.folder, self.report,
+                            dict(action="exclude", id="A", reason="migration"))
 
     def inventory(self, mode="inventory"):
         result = subprocess.run([sys.executable, "-B", str(Path(update.__file__).resolve()), mode],
@@ -271,6 +328,47 @@ class Workflow(unittest.TestCase):
         summary = json.loads(result.stdout)
         self.assertEqual(result.returncode, int(summary["status"] == "blocked"))
         return summary
+
+    def status(self, *args, cwd=None):
+        return json.loads(subprocess.check_output(
+            [sys.executable, "-B", str(Path(update.__file__).resolve()), "status", *args],
+            cwd=cwd, timeout=5))
+
+    def test_live_status_across_worktrees_and_abrupt_stop(self):
+        state = self.root / ".git/dependency-update"
+        self.assertEqual(self.status()["status"], "no-record")
+        self.assertFalse(state.exists())
+        folder = state / "example"
+        folder.mkdir(parents=True)
+        with update.checkout(self.base) as tree:
+            with redirect_stderr(io.StringIO()), progress.recording(folder, dict(mode="run", attempts=1)):
+                progress.worktree(tree)
+                first = self.status(cwd=tree)
+                self.assertEqual(first["status"], "running")
+                (folder / "1").mkdir()
+                (folder / "1/build.log").write_text("sensitive build content")
+                progress.event("local build gate", commandNumber=2)
+                second = self.status("--after", first["cursor"])
+                self.assertEqual([e["phase"] for e in second["events"]], ["local build gate"])
+                self.assertEqual(second["worktree"], str(tree))
+                self.assertGreater(second["build"]["bytes"], 0)
+                self.assertNotIn("sensitive", json.dumps(second))
+                quiet = progress.listen(state, second["cursor"], seconds=0)
+                self.assertEqual(quiet["events"], [])
+                self.assertEqual(quiet["status"], "running")
+            self.assertEqual(self.status()["status"], "interrupted")
+
+    def test_status_tracks_terminal_result_and_preserves_single_summary(self):
+        result = self.inventory()
+        snapshot = self.status()
+        self.assertEqual(snapshot["status"], "inventory")
+        self.assertEqual(snapshot["report"], result["report"])
+        self.assertEqual(snapshot["pins"], result["pins"])
+        self.assertEqual(self.inventory("verify")["status"], "blocked")
+        blocked = self.status("--after", snapshot["cursor"])
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertNotEqual(blocked["report"], result["report"])
+        self.assertIn("error", blocked)
 
     def test_offline_inventory_reports_unconfigured_sources_even_without_candidates(self):
         Path("pkg").mkdir()
@@ -453,7 +551,12 @@ class Workflow(unittest.TestCase):
                 heads.append(head)
 
             def wait(self, head, folder):
+                (folder / "build.log").write_text("compiler error")
                 return len(heads) == 2
+
+            def view(self, head):
+                if head != heads[-1]:
+                    raise ValueError("wrong PR head")
 
             def merge(self, head):
                 return head
@@ -461,10 +564,22 @@ class Workflow(unittest.TestCase):
         def fetch_local(repo, base, run):
             update.git("fetch", "--no-tags", "origin", "refs/heads/" + base)
 
+        events = io.StringIO()
         with patch.object(update, "PullRequest", LocalPR), patch.object(gh_client, "authenticate"), \
-                patch.object(update, "fetch", fetch_local):
+                patch.object(update, "fetch", fetch_local), redirect_stderr(events), \
+                progress.recording(self.folder, self.report):
             self.assertEqual("merged", self.perform([
                 dict(action="exclude", id="B", reason="incompatible")]))
+            status = progress.snapshot(self.folder.parent)
+            self.assertEqual(status["head"], heads[1])
+            self.assertEqual(status["attempt"], 2)
+            self.assertEqual(status["lastDecision"]["dependency"], "B")
+            self.assertEqual(status["lastDecision"]["attempt"], 1)
+            self.assertEqual(status["excludedIds"], ["B", "C"])
+        phases = [json.loads(line)["phase"] for line in events.getvalue().splitlines()]
+        self.assertLess(phases.index("prepare investigation evidence"), phases.index("investigation complete"))
+        self.assertLess(phases.index("investigation complete"), phases.index("exclude incompatible group"))
+        self.assertEqual(phases.count("publish candidate"), 2)
         self.assertEqual(len(heads), 2)
         self.assertEqual(update.git("rev-parse", heads[1] + "^"), heads[0])
         self.assertEqual(update.git("show", heads[0] + ":manifest"), "ABC")
@@ -498,7 +613,15 @@ class Workflow(unittest.TestCase):
 
         pr = github.PullRequest(repo, branch, "main", self.base, dict(required=["Build/build"]), remote)
         pr.url = url + "/pull/9"
-        self.assertFalse(pr.wait("head", self.folder))
+        with redirect_stderr(io.StringIO()), progress.recording(self.folder, self.report):
+            self.assertFalse(pr.wait("head", self.folder))
+            status = progress.snapshot(self.folder.parent)
+            ci = status["events"][-2]
+            self.assertEqual(ci["checks"], [dict(name="Build/build", state="FAILURE", run="7")])
+            self.assertEqual(ci["missing"], [])
+            self.assertIn("deadline", ci)
+            self.assertEqual(status["phase"], "verify failed CI run and collect logs")
+            self.assertNotIn("compiler error", json.dumps(status))
         self.assertIn("compiler error", (self.folder / "build.log").read_text())
         job["conclusion"] = "SUCCESS"
         for field, value in [("baseRefOid", "other"), ("headRefOid", "other"),
