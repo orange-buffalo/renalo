@@ -136,16 +136,37 @@ def discover(item):
     return dict(latest=latest, **artifact_date(name, latest, portal=portal))
 
 
-def decide(item, cutoff, policy):
+def decide(item, cutoff, policy, observations=None):
+    import pins
+
     try:
-        item.update(discover(item))
+        delivery = item["kind"] in pins.KINDS
+        item.update(pins.discover(item) if delivery else discover(item))
         v = item["latest"]
-        if numeric(v) <= numeric(item["current"]):
+        current = item["current"]
+        if item.get("mutable"):
+            # Publication alone cannot date the commit behind a movable tag.
+            record = (observations or {}).get(item["id"], {})
+            if (record.get("version"), record.get("sha")) != (v, item["identity"]):
+                record = dict(version=v, sha=item["identity"], since=utc(time.time()))
+            if observations is not None:
+                observations[item["id"]] = record
+            item["observed"] = record["since"]
+        if pins.version(v) < pins.version(current):
+            raise ValueError("latest release behind installed pin")
+        if (v == current and item.get("pinned") and item["pinned"] != item["identity"]
+                and item["kind"] != "image"):
+            raise ValueError("published identity changed for pinned version")
+        if v == current and (not delivery or item.get("pinned") == item["identity"]):
             status = "current"
         elif item["id"] in policy.get("manual", {}):
             status = "audit"
             item["reason"] = policy["manual"][item["id"]]
-        elif timestamp(item["published"]) > cutoff:
+        elif item.get("reviewMajor") and v.split(".")[0] != current.split(".")[0]:
+            status = "audit"
+            item["reason"] = "major migration requires review"
+        elif timestamp(item["published"]) > cutoff or (
+                "observed" in item and timestamp(item["observed"]) > cutoff):
             status = "cooling"
         else:
             status = "ready"
@@ -162,8 +183,9 @@ def starvation(previous, items, limit):
         key = item["id"]
         if item["status"] == "cooling":
             record = history.setdefault(key, {"count": 0})
-            if record.get("version") != item["latest"]:
-                record.update(version=item["latest"], count=record["count"] + 1)
+            identity = item.get("identity", item["latest"])
+            if record.get("version") != identity:
+                record.update(version=identity, count=record["count"] + 1)
             if record["count"] >= limit:
                 item["status"] = "audit"
                 item["reason"] = f"{record['count']} distinct cooling releases observed"

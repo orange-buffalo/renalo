@@ -4,8 +4,8 @@
 
 Use Linux, Python 3.11+, Git with a commit identity, the project's pinned
 tools and a trusted checkout. Inventory direct pins and build inputs first.
-These adapters query public npm, Maven Central, the Gradle Plugin Portal
-and official Gradle endpoints. Only configure public projects using those
+These adapters query public npm, Maven Central, the Gradle Plugin Portal,
+official Gradle endpoints, GitHub and Docker Hub. Only configure public projects using those
 sources. Check in `.opencode/dependencies.json` alongside the skill:
 
 ```json
@@ -40,7 +40,8 @@ sources. Check in `.opencode/dependencies.json` alongside the skill:
   that must target the same version and be excluded together.
 - For GitHub, use the actual `workflow name/job name` values. Configure
   `origin` for GitHub.com, Git push authentication and `gh` with PR, check,
-  log, contents and merge access. Require up-to-date PR branches and the
+  log, contents and merge access. Updating `.github/workflows` also requires
+  workflow write access on the **push** credential. Require up-to-date PR branches and the
   expected checks in branch protection. The API pins the head at merge;
   server rules close the race if the base changes after the last read.
   Queues, unmet reviews, missing checks, an existing open updater PR or
@@ -89,10 +90,79 @@ sources. Check in `.opencode/dependencies.json` alongside the skill:
   from the inventory must fail strict verification.
 - Compare `plan.json` with the real inventory at onboarding and after build
   changes. Recognizers are intentionally narrow. Version catalogs, computed
-  pins, nonnumeric stable schemes, private registries, workspaces, CI actions,
-  toolchains and container digests need separate coverage. External downloads
+  pins, nonnumeric stable schemes, private registries and workspaces need
+  separate coverage. External downloads
   outside Gradle/Bun resolution aren't in these graphs. Track them manually
   until supported. No independent churn of transitive versions.
+
+## Actions, Linux x64 tools and Docker Hub
+
+Add `delivery` to the policy, e.g.:
+
+```json
+{
+  "delivery": {
+    "workflows": [".github/workflows/build.yml"],
+    "actions": ["actions/checkout", "actions/setup-java", "oven-sh/setup-bun"],
+    "java": 25,
+    "images": [
+      {"path":"Dockerfile", "name":"oven/bun"},
+      {"path":"build.gradle.kts", "name":"eclipse-temurin", "suffix":"-jre"},
+      {"path":"compose.yml", "name":"postgres", "suffix":"-alpine", "reviewMajor":true}
+    ]
+  },
+  "groups": [["tool:bun", "image:oven/bun"], ["tool:java", "image:eclipse-temurin-jre"]]
+}
+```
+
+- List every workflow and allowlist the public `owner/repo` of every `uses:`
+  (subpaths supported). Exact `@vX.Y.Z` or `@<40 hex> # vX.Y.Z` only. The
+  highest stable numeric GitHub release must cool. Resolve annotated tags
+  to commits. For non-immutable releases, **also** require the same tag/SHA
+  observed across a full cooldown. Keep `action-refs.json` between runs.
+  This catches observed moves, not moves between scans. A pinned SHA that
+  changes at the same version requires investigation. Eligible updates and
+  tag conversions always write the full SHA. GitHub API quota failures defer.
+- Tool steps assume hosted x64 Ubuntu with AVX2, six-space `- uses:` lines,
+  double-quoted `bun-version` and `java-version`, `distribution: temurin` or
+  the runner's `jdkfile` block. Take the latest stable Temurin patch/build
+  within the declared Java language line (including security releases with
+  four components). Check npm's maximum Bun against the GitHub release.
+  Cool the later of publication and exact uploaded asset update, and verify
+  the SHA-256 at CI download. `setup-bun` reuses the verified preinstall;
+  `setup-java` consumes the verified archive. Check these assumptions when
+  migrating setup actions. The runner host still supplies its own build tools.
+- Images require one literal `name:tag@sha256:…` per selector. Keep the
+  specified variant. Use full numeric tags (three components, two for
+  PostgreSQL), or Temurin's `_build` format. For Testcontainers PostgreSQL
+  set `digestOnly:true` and keep a `// PostgreSQL 18.7-bookworm;` marker.
+  For Bun and Temurin require the matching tool release tag, otherwise
+  enumerate Docker Hub tag pages. Use the exact manifest digest and
+  `tag_last_pushed`, including same-tag rebuilds. `reviewMajor:true` flags
+  untested migrations without falling back. Group related runtime/tool pins.
+- Review new workflows, nested actions, Dockerfile stages, image platforms,
+  installer behavior, runner OS and build-time downloads separately. These
+  checks cover configured direct pins, not the internals of actions or images.
+
+## Portable updates
+
+Keep this whole directory tracked. All runner code, tests and instructions
+live here. `scan`, `verify` and `run` require no bootstrap installation.
+Project policy, baselines and reports stay outside the shared directory.
+
+On a host with the trusted `bootstrap-project` master, a tracked
+`.opencode/dependency-base.json` with `sync:true` enrolls a pristine copy
+in session-start refresh. The global instruction invokes `quality.py
+sync-runner .` on the first development task. Review and commit the resulting
+diff before scheduling. Set `sync:false` to pause. Local drift blocks the
+whole refresh. To enroll a reviewed matching copy manually:
+
+```sh
+python3 -IB ~/.config/opencode/skills/bootstrap-project/scripts/quality.py enroll-runner .
+```
+
+For portable fixes, add a regression test and follow the global master's
+`maintenance.md` promotion procedure. There is no automatic upstream import.
 
 ## Operation
 

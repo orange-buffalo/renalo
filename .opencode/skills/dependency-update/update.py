@@ -15,6 +15,7 @@ import traceback
 import bun
 import gradle
 import investigate
+import pins
 from github import PullRequest
 from registry import SECONDS, decide, parallel, require, starvation, utc
 
@@ -72,10 +73,15 @@ def plan(root, policy, cutoff, history):
     if "gradle" in policy:
         gradle.inventory(root / gradle.XML)
         items.extend(gradle.scan(root, policy["gradle"]))
+    if "delivery" in policy:
+        items.extend(pins.scan(root, policy["delivery"]))
     keys = {i["id"] for i in items}
     require(items and len(items) == len(keys), "empty or duplicate dependency inventory")
     require(policy.get("manual", {}).keys() <= keys, "missing manual dependency")
-    parallel(lambda i: decide(i, cutoff, policy), items)
+    observations = history.with_name("action-refs.json")
+    refs = json.loads(observations.read_text()) if observations.exists() else {}
+    parallel(lambda i: decide(i, cutoff, policy, refs), items)
+    save(observations, refs)
     previous = json.loads(history.read_text()) if history.exists() else {}
     save(history, starvation(previous, items, policy.get("auditAfter", 3)))
     seen = set()
@@ -93,7 +99,7 @@ def plan(root, policy, cutoff, history):
 
 def resolve(root, active, policy, cutoff, folder, run):
     files, graphs = set(), {}
-    batch = [i for i in active if i["kind"] != "bun"]
+    batch = [i for i in active if i["kind"] in ("maven", "plugin", "micronaut", "wrapper")]
     if batch:
         touched, graphs["gradle"] = gradle.apply(root, batch, cutoff, folder / "age", run,
                                                  policy["gradle"])
@@ -105,6 +111,14 @@ def resolve(root, active, policy, cutoff, folder, run):
                 for name in ("package.json", "bun.lock", "biome.json")), cwd=root)
             touched, graphs["bun:" + path] = bun.apply(root, batch, cutoff, run)
             files.update(touched)
+    batch = [i for i in active if i["kind"] in pins.KINDS]
+    if batch:
+        # Jib pins can share a file with Gradle; apply after offset-based edits.
+        untouched = {path for i in batch for path in i["paths"]} - files
+        if untouched:
+            git("diff", "--exit-code", "HEAD", "--", *untouched, cwd=root)
+        files.update(pins.apply(root, batch, policy["delivery"], cutoff))
+        graphs["delivery"] = batch
     save(folder / "graphs.json", graphs)
     return files
 
@@ -214,7 +228,8 @@ def workflow(mode, policy, state, folder, report):
                     head = git("commit-tree", tree, "-p", previous, "-m", message)
                     git("update-ref", "refs/heads/" + branch, head, "" if previous == sha else previous)
                     body = "UTC cutoff: " + report["cutoff"] + "\n\n" + "\n".join(
-                        f"- `{i['id']}` {i['current']} → {i['latest']} ({i['published']})" for i in active)
+                        f"- `{i['id']}` {i['current']} → {i['latest']} ({i['published']})"
+                        + (f" `{i['identity']}`" if "identity" in i else "") for i in active)
                     pr.publish(head, previous, body)
                     previous = head
                     report.update(pr=pr.url, head=head)

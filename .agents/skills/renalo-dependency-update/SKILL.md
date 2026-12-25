@@ -10,8 +10,10 @@ compatibility: "requires: gh CLI, git, Java 25, Bun 1.3+, Gradle wrapper, reposi
 
 For scheduled or explicitly automated maintenance use only
 `.opencode/skills/dependency-update/SKILL.md`. The scripted lane covers Gradle,
-plugins, wrapper, JVM dependencies, UI and documentation Bun locks, including
-transitives. It may commit bounded mechanical fixes and exclude incompatible
+plugins, wrapper, JVM dependencies, UI and documentation Bun locks with their
+transitives, GitHub Actions, Bun and Temurin 25 archives and Docker Hub digest
+pins. Keep PostgreSQL major changes to the Compose example under manual
+migration review. It may commit bounded mechanical fixes and exclude incompatible
 updates automatically. Its policy is `.opencode/dependencies.json`. Keep
 documentation on TypeScript 6. The manual procedure below covers the remaining
 surfaces and larger migrations; use it separately from scheduled runs.
@@ -111,7 +113,11 @@ Update both Bun projects' manifests to their selected age-eligible versions, pre
 
 Use `--lockfile-only --ignore-scripts --minimum-release-age=<elapsed-seconds-since-cutoff>` on both installs above. Check every new lock entry with `bun.delta` before frozen installation. Defer a direct update that requires an uncooled transitive version.
 
-Update container tags and GitHub Actions to the selected age-eligible releases. A mutable alias must not resolve to a release newer than the cutoff; select a specific eligible version or immutable digest/commit when necessary. Keep version ranges and exact pins consistent with each manifest's existing policy unless age-safe resolution requires a tighter constraint; document any such change.
+Update container tags and GitHub Actions to the selected age-eligible releases.
+Use full commit SHAs with `# vX.Y.Z` comments and digest-pinned images. Keep
+Testcontainers digest-only with its `// PostgreSQL X.Y-bookworm;` marker.
+Preserve archive checksums and tool/image alignment. Follow the runner's
+`SETUP.md` rules for movable tags and same-version rebuilds.
 
 Rerun the reports. Account for every retained direct version, including cooling releases, missing dates, compatibility holds and grouped updates.
 

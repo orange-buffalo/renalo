@@ -12,11 +12,75 @@ import bun
 import github
 import gradle
 import investigate
+import pins
 import registry
 import update
 
 
 class Gates(unittest.TestCase):
+    def test_action_release_and_movable_tag_have_independent_clocks(self):
+        rows = [dict(tag_name="v" + version, published_at=registry.utc(date), draft=False,
+                     prerelease=False, immutable=False, html_url="https://example.org")
+                for version, date in [("1.9.0", 3), ("1.10.0", 50)]]
+        repo = "owner/tools"
+        line = "      - uses: owner/tools/setup@v1.8.0"
+        refs = {}
+
+        def lookup(now, sha):
+            item, = pins.workflow("ci.yml", line, {"actions": [repo]})
+            tag = {"object": dict(type="tag", sha="d" * 40)}
+            commit = {"object": dict(type="commit", sha=sha * 40)}
+            with patch.object(pins, "request", side_effect=map(json.dumps, [rows, tag, commit])), \
+                    patch.object(registry.time, "time", return_value=now):
+                return registry.decide(item, now - 100, {}, refs)
+
+        self.assertEqual("cooling", lookup(200, "a")["status"])
+        self.assertEqual("cooling", lookup(300, "b")["status"])
+        item = lookup(400, "b")
+        self.assertEqual("ready", item["status"])
+        updated = pins.change(line, item)
+        self.assertEqual(updated, "      - uses: owner/tools/setup@" + "b" * 40 + " # v1.10.0")
+        line = updated
+        self.assertEqual("unknown", lookup(600, "c")["status"])
+
+    def test_new_digest_on_same_version_must_cool(self):
+        old, new = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+        text = '// PostgreSQL 18.7-bookworm;\n"postgres@' + old + '"'
+        item = pins.image("test.java", text, dict(name="postgres", suffix="-bookworm", digestOnly=True))
+        rows = [{"results": [{"name": "18.6-bookworm"}], "next": "page2"},
+                {"results": [{"name": "18.7-bookworm"}, {"name": "19rc1-bookworm"}], "next": None},
+                {"name": "18.7-bookworm", "digest": new, "tag_last_pushed": registry.utc(60)}]
+        for cutoff, expected in [(59, "cooling"), (60, "ready")]:
+            with patch.object(pins, "request", side_effect=map(json.dumps, rows)):
+                self.assertEqual(expected, registry.decide(item, cutoff, {})["status"])
+        self.assertEqual(text.replace(old, new), pins.change(text, item))
+
+    def test_archive_updates_round_trip_and_java_security_patch_order(self):
+        self.assertGreater(pins.version("25.0.5.1+2"), pins.version("25.0.5+8"))
+        self.assertGreater(pins.version("25.0.6+1"), pins.version("25.0.5.1+2"))
+        config = {"actions": ["oven-sh/setup-bun", "actions/setup-java"], "java": 25}
+        text = '''      - uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/setup-java@v6.2.0
+        with:
+          distribution: temurin
+          java-version: "25.0.5+8"
+'''
+        for checksum, bun_v, java_v in [("a", "1.5.0", "25.0.5.1+2"), ("b", "1.6.0", "25.0.6+10")]:
+            identity = "sha256:" + checksum * 64
+            for row in pins.workflow("ci.yml", text, config):
+                if row["kind"] == "tool":
+                    text = pins.change(text, dict(row, latest=bun_v if row["name"] == "bun" else java_v,
+                                                  identity=identity))
+            tools = [row for row in pins.workflow("ci.yml", text, config) if row["kind"] == "tool"]
+            self.assertEqual([bun_v, java_v], [row["current"] for row in tools])
+            self.assertEqual([identity, identity], [row["pinned"] for row in tools])
+            self.assertEqual(2, text.count("sha256sum --check"))
+            self.assertIn("distribution: jdkfile", text)
+        with self.assertRaises(ValueError):
+            list(pins.workflow("ci.yml", text.replace("jdk-25.0.6", "jdk-25.0.4"), config))
+
     def test_highest_stable_only(self):
         metadata = {
             "versions": {v: {} for v in ["1.1.0", "1.9.0", "1.10.0", "2.0.0-rc.1"]},
