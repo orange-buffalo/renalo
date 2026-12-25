@@ -5,7 +5,8 @@ description: Run scheduled dependency maintenance, or apply latest-only cooldown
 
 ## Scheduled or explicitly authorized automatic update
 
-From the configured repository root run exactly once:
+Use authenticated `gh` for all GitHub access, including metadata and assets.
+Never retry anonymously. From the configured repository root run exactly once:
 
 ```sh
 python3 -B .opencode/skills/dependency-update/update.py run

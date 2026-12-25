@@ -3,12 +3,14 @@ from contextlib import chdir
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import bun
+import gh_client
 import github
 import gradle
 import investigate
@@ -18,6 +20,34 @@ import update
 
 
 class Gates(unittest.TestCase):
+    def test_gh_required_before_any_lookup(self):
+        self.addCleanup(gh_client.authenticate.cache_clear)
+        for mode in ("scan", "verify", "run"):
+            for error in (FileNotFoundError(), subprocess.CalledProcessError(1, "gh")):
+                with patch.object(subprocess, "run", side_effect=error) as command, \
+                        patch.object(update, "plan") as plan, self.assertRaises(gh_client.GitHubAuthRequired):
+                    update.workflow(mode, {"gate": {"type": "github"}, "base": "main"}, None, Path("."), {})
+                self.assertEqual(command.call_args.args[0][:3], ["gh", "auth", "status"])
+                plan.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "unsupported registry"):
+            registry.request("https://api.github.com/repos/actions/checkout/releases")
+
+    def test_no_anonymous_fallback_after_gh_failure(self):
+        with patch.object(gh_client, "authenticate"), \
+                patch.object(subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, "gh")) as cmd, \
+                patch.object(registry, "request") as http, self.assertRaises(gh_client.GitHubRequestFailed):
+            registry.gradle_release()
+        self.assertEqual(cmd.call_args.args[0], ["gh", "api", "--hostname", "github.com",
+                                                 "repos/gradle/gradle/releases/latest"])
+        http.assert_not_called()
+
+    def test_git_transport_requires_gh_before_contacting_remote(self):
+        with patch.object(gh_client, "call", return_value=b"") as gh, \
+                patch.object(subprocess, "run") as git, self.assertRaises(gh_client.GitHubAuthRequired):
+            gh_client.transport("owner/project", "fetch", "main")
+        self.assertEqual(gh.call_args.args[:2], ("auth", "token"))
+        git.assert_not_called()
+
     def test_action_release_and_movable_tag_have_independent_clocks(self):
         rows = [dict(tag_name="v" + version, published_at=registry.utc(date), draft=False,
                      prerelease=False, immutable=False, html_url="https://example.org")
@@ -30,7 +60,7 @@ class Gates(unittest.TestCase):
             item, = pins.workflow("ci.yml", line, {"actions": [repo]})
             tag = {"object": dict(type="tag", sha="d" * 40)}
             commit = {"object": dict(type="commit", sha=sha * 40)}
-            with patch.object(pins, "request", side_effect=map(json.dumps, [rows, tag, commit])), \
+            with patch.object(pins, "api", side_effect=map(json.dumps, [rows, tag, commit])), \
                     patch.object(registry.time, "time", return_value=now):
                 return registry.decide(item, now - 100, {}, refs)
 
@@ -77,9 +107,18 @@ class Gates(unittest.TestCase):
             self.assertEqual([bun_v, java_v], [row["current"] for row in tools])
             self.assertEqual([identity, identity], [row["pinned"] for row in tools])
             self.assertEqual(2, text.count("sha256sum --check"))
+            self.assertEqual(2, text.count("gh release download"))
+            self.assertEqual(2, text.count("GH_TOKEN: ${{ github.token }}"))
             self.assertIn("distribution: jdkfile", text)
         with self.assertRaises(ValueError):
             list(pins.workflow("ci.yml", text.replace("jdk-25.0.6", "jdk-25.0.4"), config))
+
+    def test_temurin_latest_must_match_highest_stable_tag(self):
+        tags = [{"name": "jdk-" + v} for v in ["25.0.5+8", "25.0.6+3-ea-beta", "25.0.5.1+2"]]
+        release = {"tag_name": "jdk-25.0.5+8", "draft": False, "prerelease": False}
+        with patch.object(pins, "api", side_effect=map(json.dumps, [tags, release])):
+            with self.assertRaisesRegex(ValueError, "unconfirmed Temurin release"):
+                pins.tool("java", "25")
 
     def test_highest_stable_only(self):
         metadata = {
@@ -227,7 +266,11 @@ class Workflow(unittest.TestCase):
             def merge(self, head):
                 return head
 
-        with patch.object(update, "PullRequest", LocalPR):
+        def fetch_local(repo, base, run):
+            update.git("fetch", "--no-tags", "origin", "refs/heads/" + base)
+
+        with patch.object(update, "PullRequest", LocalPR), patch.object(gh_client, "authenticate"), \
+                patch.object(update, "fetch", fetch_local):
             self.assertEqual("merged", self.perform([
                 dict(action="exclude", id="B", reason="incompatible")]))
         self.assertEqual(len(heads), 2)

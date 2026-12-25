@@ -4,10 +4,10 @@ import json
 import re
 import urllib.parse
 
+from gh_client import api
 from registry import npm, numeric, request, require, timestamp, utc
 
 KINDS = {"action", "tool", "image"}
-GITHUB = "https://api.github.com/repos"
 HUB = "https://hub.docker.com/v2/repositories"
 SEMVER = r"\d+\.\d+\.\d+"
 JDK = r"\d+\.\d+\.\d+(?:\.\d+)?\+\d+"
@@ -53,7 +53,8 @@ def workflow(path, text, config):
         if key == "bun" and "Download and verify Bun" in text:
             digest = single(r"^ +printf '%s  %s\\n' '([a-f0-9]{64})' \"\$bun_zip\""
                             r" \| sha256sum --check$", text, "Bun digest")[1]
-            require(bun_archive(match[1], digest) in text, "unrecognized Bun download")
+            item["legacy"] = legacy_block(bun_archive, match[1], digest) in text
+            require(item["legacy"] or bun_archive(match[1], digest) in text, "unrecognized Bun download")
             item["pinned"] = "sha256:" + digest
         if key == "java":
             major = str(config["java"])
@@ -63,7 +64,8 @@ def workflow(path, text, config):
             if distro == "jdkfile":
                 digest = single(r"^ +printf '%s  %s\\n' '([a-f0-9]{64})' \"\$archive\""
                                 r" \| sha256sum --check$", text, "JDK digest")[1]
-                require(archive(match[1], digest) in text, "unrecognized JDK download")
+                item["legacy"] = legacy_block(archive, match[1], digest) in text
+                require(item["legacy"] or archive(match[1], digest) in text, "unrecognized JDK download")
                 item["pinned"] = "sha256:" + digest
         yield item
 
@@ -108,33 +110,27 @@ def scan(root, config):
         yield image(spec["path"], read(spec["path"]), spec)
 
 
-def releases(repo):
+def pages(repo, endpoint):
     # Enumerate every page. /latest can point at a maintenance branch.
     for page in range(1, 21):
-        rows = json.loads(request(f"{GITHUB}/{repo}/releases?per_page=100&page={page}"))
+        rows = json.loads(api(f"repos/{repo}/{endpoint}?per_page=100&page={page}"))
         require(isinstance(rows, list), "bad GitHub response")
-        for row in rows:
-            if not row["prerelease"] and not row["draft"]:
-                yield row
+        yield from rows
         if len(rows) < 100:
             return
     raise ValueError("incomplete release inventory")
 
 
-def highest(repo, prefix, pattern):
-    options = [(r["tag_name"][len(prefix):], r) for r in releases(repo)
-               if re.fullmatch(prefix + pattern, r["tag_name"])]
-    require(options, f"missing stable release for {repo}")
-    return max(options, key=lambda pair: version(pair[0]))
-
-
 def action(item):
     repo = item["repo"]
-    latest, row = highest(repo, "v", SEMVER)
-    base = f"{GITHUB}/{repo}"
-    obj = json.loads(request(f"{base}/git/ref/tags/v{latest}"))["object"]
+    options = [(r["tag_name"][1:], r) for r in pages(repo, "releases")
+               if not r["prerelease"] and not r["draft"] and re.fullmatch("v" + SEMVER, r["tag_name"])]
+    require(options, f"missing stable release for {repo}")
+    latest, row = max(options, key=lambda pair: version(pair[0]))
+    base = f"repos/{repo}"
+    obj = json.loads(api(f"{base}/git/ref/tags/v{latest}"))["object"]
     if obj["type"] == "tag" and re.fullmatch(SHA, obj["sha"]):
-        obj = json.loads(request(f"{base}/git/tags/{obj['sha']}"))["object"]
+        obj = json.loads(api(f"{base}/git/tags/{obj['sha']}"))["object"]
     require(obj["type"] == "commit" and re.fullmatch(SHA, obj["sha"]), "invalid action ref")
     if row.get("immutable") and re.fullmatch(SHA, row["target_commitish"]):
         require(row["target_commitish"] == obj["sha"], "release and tag disagree")
@@ -157,14 +153,20 @@ def bun_url(v):
 def tool(key, major=None):
     if key == "bun":
         _, latest, dates, _ = npm("bun")
-        row = json.loads(request(f"{GITHUB}/oven-sh/bun/releases/latest"))
+        row = json.loads(api("repos/oven-sh/bun/releases/latest"))
         require(row["tag_name"] == "bun-v" + latest and not row["prerelease"] and not row["draft"],
                 "unconfirmed Bun release")
         url = bun_url(latest)
         published = max(timestamp(dates[latest]), timestamp(row["published_at"]))
     else:
-        latest, row = highest(f"adoptium/temurin{major}-binaries", "jdk-", JDK)
-        require(latest.split(".")[0] == major, "unexpected Temurin line")
+        # Full release pages include every nightly build's assets (~47 MB for Java 25).
+        repo = f"adoptium/temurin{major}-binaries"
+        tags = [r["name"][4:] for r in pages(repo, "tags") if re.fullmatch("jdk-" + JDK, r["name"])]
+        require(tags, "missing Temurin tags")
+        latest = max(tags, key=version)
+        row = json.loads(api(f"repos/{repo}/releases/latest"))
+        require(latest.split(".")[0] == major and row["tag_name"] == "jdk-" + latest
+                and not row["prerelease"] and not row["draft"], "unconfirmed Temurin release")
         url = jdk_url(latest)
         published = timestamp(row["published_at"])
     assets = [a for a in row["assets"] if a["browser_download_url"] == url and a["state"] == "uploaded"]
@@ -217,24 +219,37 @@ def discover(item):
 
 def archive(v, checksum):
     return f"""      - name: Download and verify Temurin JDK
+        env:
+          GH_TOKEN: ${{{{ github.token }}}}
         run: |
           archive="$RUNNER_TEMP/temurin-jdk.tar.gz"
-          curl --fail --silent --show-error --location --output "$archive" \\
-            '{jdk_url(v)}'
+          gh release download 'jdk-{v}' --repo 'github.com/adoptium/temurin{v.split('.')[0]}-binaries' \\
+            --pattern '{jdk_url(v).split('/')[-1]}' --output "$archive"
           printf '%s  %s\\n' '{checksum}' "$archive" | sha256sum --check
 """
 
 
 def bun_archive(v, checksum):
     return f"""      - name: Download and verify Bun
+        env:
+          GH_TOKEN: ${{{{ github.token }}}}
         run: |
           bun_zip="$RUNNER_TEMP/bun-linux-x64.zip"
-          curl --fail --silent --show-error --location --output "$bun_zip" \\
-            '{bun_url(v)}'
+          gh release download 'bun-v{v}' --repo github.com/oven-sh/bun \\
+            --pattern 'bun-linux-x64.zip' --output "$bun_zip"
           printf '%s  %s\\n' '{checksum}' "$bun_zip" | sha256sum --check
           unzip -q "$bun_zip" -d "$RUNNER_TEMP"
           install -Dm755 "$RUNNER_TEMP/bun-linux-x64/bun" "$HOME/.bun/bin/bun"
 """
+
+
+def legacy_block(download, v, checksum):
+    """Recognize the old literal step solely to replace it with authenticated gh."""
+    url, var = (jdk_url(v), "archive") if download == archive else (bun_url(v), "bun_zip")
+    block = download(v, checksum).splitlines(keepends=True)
+    return (block[0] + "".join(block[3:5])
+            + f'          curl --fail --silent --show-error --location --output "${var}" \\\n'
+            + f"            '{url}'\n" + "".join(block[7:]))
 
 
 def change(text, item):
@@ -264,7 +279,8 @@ def change(text, item):
         download = archive if name == "java" else bun_archive
         block = download(new, target.split(":")[1])
         if pin:
-            replace(download(old, pin.split(":")[1]), block)
+            digest = pin.split(":")[1]
+            replace(legacy_block(download, old, digest) if item.get("legacy") else download(old, digest), block)
         else:
             owner = "actions/setup-java" if name == "java" else "oven-sh/setup-bun"
             marker = "      - uses: " + owner + "@"

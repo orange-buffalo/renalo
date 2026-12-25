@@ -40,18 +40,18 @@ Do not use this skill for a request limited to one named dependency.
 Run:
 
 ```bash
-gh auth status
+gh auth status --active --hostname github.com
 gh repo view --json nameWithOwner,url,defaultBranchRef
 git rev-parse --is-inside-work-tree
 git status --short --branch
 git log --oneline --decorate -n 10
-git fetch origin main
+python3 -B -c 'import sys; sys.path.insert(0, ".opencode/skills/dependency-update"); import gh_client; gh_client.transport("orange-buffalo/renalo", "fetch", "--no-tags", "refs/heads/main:refs/remotes/origin/main")'
 ```
 
-Require an authenticated GitHub session, the `orange-buffalo/renalo` repository, `main` as the default branch, and a clean worktree. If currently on `main`, fast-forward it and create a descriptive branch:
+Require an authenticated GitHub session, the `orange-buffalo/renalo` repository, `main` as the default branch, and a clean worktree. Use `gh api` for GitHub metadata and `gh release download` for release assets. Use the active `gh` credential for Git transfers. Stop on authentication failure; never fall back to anonymous GitHub access. If currently on `main`, fast-forward it and create a descriptive branch:
 
 ```bash
-git pull --ff-only origin main
+git merge --ff-only origin/main
 git switch -c chore/update-dependencies
 ```
 
@@ -164,9 +164,9 @@ git commit -m "chore(deps): update dependencies"
 Rebase and push safely:
 
 ```bash
-git fetch origin main
+python3 -B -c 'import sys; sys.path.insert(0, ".opencode/skills/dependency-update"); import gh_client; gh_client.transport("orange-buffalo/renalo", "fetch", "--no-tags", "refs/heads/main:refs/remotes/origin/main")'
 git rebase origin/main
-git push --force-with-lease -u origin "$(git branch --show-current)"
+python3 -B -c 'import sys; sys.path.insert(0, ".opencode/skills/dependency-update"); import gh_client; gh_client.transport("orange-buffalo/renalo", "push", "HEAD:refs/heads/" + sys.argv[1])' "$(git branch --show-current)"
 ```
 
 Create a PR against `main` with a Conventional Commit title. Use a temporary Markdown file for the body. Summarize dependency groups, compatibility changes, and intentionally retained versions. Do not invent validation claims or issue links.
@@ -196,7 +196,7 @@ For each failure:
 5. Inspect the remediation diff and report the CI root cause, fix, and local verification to the user.
 6. Stop and wait for explicit user approval. Do not commit or push the remediation while waiting.
 7. After approval, commit the fix as a new commit; do not amend.
-8. Push normally unless another rebase made `--force-with-lease` necessary.
+8. Use the authenticated push above. If a rebase requires `--force-with-lease`, verify the exact previous branch SHA with `gh api` and supply the explicit lease to `gh_client.transport`.
 9. Wait for all new checks with `gh pr checks <pr-number> --watch`.
 10. If any new check fails, repeat this investigation, fix, and user-review gate before the next push.
 

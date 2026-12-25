@@ -2,6 +2,7 @@
 import datetime as dt
 import email.utils
 import functools
+import http.client
 import json
 import re
 import time
@@ -11,9 +12,25 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 
+import gh_client
+
 CENTRAL = "https://repo.maven.apache.org/maven2"
 PORTAL = "https://plugins.gradle.org/m2"
 SECONDS = 259200
+
+
+class RegistryRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        dest = urllib.parse.urlsplit(newurl)
+        host = (dest.hostname or "").rstrip(".")
+        require(dest.scheme == "https" and not any(
+            host == domain or host.endswith("." + domain)
+            for domain in ("github.com", "githubusercontent.com", "githubassets.com")),
+            "unsupported registry redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+HTTP = urllib.request.build_opener(RegistryRedirect)
 
 
 def require(ok, message):
@@ -39,12 +56,14 @@ def parallel(fn, items):
 def request(url, head=False):
     req = urllib.request.Request(url, method="HEAD" if head else "GET",
                                  headers={"User-Agent": "dependency-update/1"})
+    require(req.host in {"registry.npmjs.org", "plugins.gradle.org", "repo.maven.apache.org",
+                         "services.gradle.org", "hub.docker.com"}, "unsupported registry")
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=25) as response:
+            with HTTP.open(req, timeout=25) as response:
                 require(response.url.startswith("https://"), "insecure redirect")
                 return response.headers if head else response.read()
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.IncompleteRead) as exc:
             if attempt == 2 or getattr(exc, "code", 500) not in (429, 500, 502, 503, 504):
                 raise
             time.sleep(2 ** attempt)
@@ -101,7 +120,7 @@ def artifact_date(coord, version, filename=None, portal=False):
 
 def gradle_release():
     url = "https://api.github.com/repos/gradle/gradle/releases/latest"
-    release = json.loads(request(url))
+    release = json.loads(gh_client.api("repos/gradle/gradle/releases/latest"))
     current = json.loads(request("https://services.gradle.org/versions/current"))
     v = current["version"]
     require(re.fullmatch(r"\d+\.\d+\.\d+", v) and release["tag_name"] == "v" + v
@@ -157,7 +176,7 @@ def decide(item, cutoff, policy, observations=None):
         if (v == current and item.get("pinned") and item["pinned"] != item["identity"]
                 and item["kind"] != "image"):
             raise ValueError("published identity changed for pinned version")
-        if v == current and (not delivery or item.get("pinned") == item["identity"]):
+        if v == current and not item.get("legacy") and (not delivery or item.get("pinned") == item["identity"]):
             status = "current"
         elif item["id"] in policy.get("manual", {}):
             status = "audit"
@@ -170,7 +189,7 @@ def decide(item, cutoff, policy, observations=None):
             status = "cooling"
         else:
             status = "ready"
-    except (OSError, ValueError, TypeError, KeyError, ET.ParseError) as exc:
+    except (OSError, http.client.IncompleteRead, ValueError, TypeError, KeyError, ET.ParseError) as exc:
         status = "unknown"
         item["reason"] = str(exc)[:240]
     item["status"] = status

@@ -39,13 +39,22 @@ sources. Check in `.opencode/dependencies.json` alongside the skill:
   `plan.json` IDs to hold reasons. `groups` contains disjoint lists of IDs
   that must target the same version and be excluded together.
 - For GitHub, use the actual `workflow name/job name` values. Configure
-  `origin` for GitHub.com, Git push authentication and `gh` with PR, check,
+  `origin` for GitHub.com and authenticate `gh` with PR, check,
   log, contents and merge access. Updating `.github/workflows` also requires
   workflow write access on the **push** credential. Require up-to-date PR branches and the
   expected checks in branch protection. The API pins the head at merge;
   server rules close the race if the base changes after the last read.
   Queues, unmet reviews, missing checks, an existing open updater PR or
   changed refs stop automation. Resolve blocked PRs before the next run.
+- Require `gh auth status --active --hostname github.com` for **all modes**
+  using GitHub, including Gradle and delivery lookups. Authenticate with
+  `gh auth login` or provide `GH_TOKEN` to `gh` in the job environment.
+  A missing CLI, missing login or failed GitHub API call blocks the run.
+  Use `gh api` and `gh release download` only for GitHub metadata and assets.
+  Native Git fetch/push use the active `gh` credential from the first HTTPS
+  request to the configured repo. No anonymous fallback or saved Git config.
+  Do not pass credentials to builds. Runner-launched `./gradlew` commands
+  preseed the default wrapper cache via `gh` and verify the distribution SHA.
 - Without remote CI, use e.g.
   `"gate":{"type":"local","commands":[["./gradlew","--dependency-verification","strict","build"]]}`.
   Each argv array runs at the candidate root; include **all** project checks.
@@ -122,14 +131,15 @@ Add `delivery` to the policy, e.g.:
   observed across a full cooldown. Keep `action-refs.json` between runs.
   This catches observed moves, not moves between scans. A pinned SHA that
   changes at the same version requires investigation. Eligible updates and
-  tag conversions always write the full SHA. GitHub API quota failures defer.
+  tag conversions always write the full SHA. GitHub API quota failures block.
 - Tool steps assume hosted x64 Ubuntu with AVX2, six-space `- uses:` lines,
   double-quoted `bun-version` and `java-version`, `distribution: temurin` or
   the runner's `jdkfile` block. Take the latest stable Temurin patch/build
   within the declared Java language line (including security releases with
   four components). Check npm's maximum Bun against the GitHub release.
   Cool the later of publication and exact uploaded asset update, and verify
-  the SHA-256 at CI download. `setup-bun` reuses the verified preinstall;
+  the SHA-256 at CI download. Generated steps use `gh release download` with
+  step-scoped `GH_TOKEN: ${{ github.token }}`. `setup-bun` reuses the verified preinstall;
   `setup-java` consumes the verified archive. Check these assumptions when
   migrating setup actions. The runner host still supplies its own build tools.
 - Images require one literal `name:tag@sha256:…` per selector. Keep the

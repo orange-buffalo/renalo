@@ -3,7 +3,17 @@ import json
 import re
 import time
 
+import gh_client
 from registry import require
+
+
+def fetch(repo, base, run):
+    require(re.fullmatch(r"[\w.-]+/[\w.-]+", repo), "invalid GitHub repository")
+    for option in ([], ["--push"]):
+        url = run(["git", "remote", "get-url", *option, "origin"]).removesuffix(".git")
+        require(url in ("https://github.com/" + repo, "git@github.com:" + repo),
+                "unexpected origin")
+    gh_client.transport(repo, "fetch", "--no-tags", "refs/heads/" + base)
 
 
 def verdict(pr, required):
@@ -37,10 +47,6 @@ class PullRequest:
         require(policy["required"], "name the expected workflow/job checks")
         self.repo, self.branch, self.base, self.sha = repo, branch, base, sha
         self.policy, self.run, self.url = policy, run, None
-        for option in ([], ["--push"]):
-            url = run(["git", "remote", "get-url", *option, "origin"]).removesuffix(".git")
-            require(url in ("https://github.com/" + repo, "git@github.com:" + repo),
-                    "unexpected origin")
 
     def gh(self, *args):
         return self.run(["gh", *args])
@@ -65,7 +71,7 @@ class PullRequest:
     def publish(self, head, previous, body):
         if self.url:
             self.view(previous)
-        self.run(["git", "push", "origin", f"{head}:refs/heads/{self.branch}"])
+        gh_client.transport(self.repo, "push", f"{head}:refs/heads/{self.branch}")
         if self.url:
             self.gh("pr", "edit", self.url, "--body", body)
         else:

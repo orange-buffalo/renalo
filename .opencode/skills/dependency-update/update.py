@@ -13,10 +13,11 @@ import time
 import traceback
 
 import bun
+import gh_client
 import gradle
 import investigate
 import pins
-from github import PullRequest
+from github import PullRequest, fetch
 from registry import SECONDS, decide, parallel, require, starvation, utc
 
 POLICY = ".opencode/dependencies.json"
@@ -56,6 +57,8 @@ def builder(cache, folder):
         env.update(HOME=str(cache), GRADLE_USER_HOME=str(cache / "gradle"),
                    JAVA_TOOL_OPTIONS="-Duser.home=" + str(cache),
                    BUN_INSTALL_CACHE_DIR=str(cache / "bun"), **extra)
+        if args[0] == "./gradlew":
+            gradle.seed_distribution(cwd, cache / "gradle")
         with (folder / "build.log").open("a") as log:
             subprocess.run(args, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
                            check=True, timeout=3600)
@@ -162,12 +165,16 @@ def clean_base(base, sha):
 def workflow(mode, policy, state, folder, report):
     gate, base = policy["gate"], policy["base"]
     require(gate["type"] in ("github", "local"), "configure a build gate")
+    delivery = policy.get("delivery", {})
+    if (gate["type"] == "github" or delivery.get("workflows") or "gradle" in policy
+            or any(i["name"] in ("oven/bun", "eclipse-temurin") for i in delivery.get("images", []))):
+        gh_client.authenticate()
     branch = "chore/deps-" + folder.name
     pr = None
     sha = git("rev-parse", "HEAD")
     if mode == "run":
         if gate["type"] == "github":
-            git("fetch", "--no-tags", "origin", "refs/heads/" + base)
+            fetch(gate["repo"], base, execute)
             sha = git("rev-parse", "FETCH_HEAD")
             pr = PullRequest(gate["repo"], branch, base, sha, gate, execute)
         else:
@@ -272,6 +279,7 @@ def workflow(mode, policy, state, folder, report):
 
 
 def main():
+    os.environ.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["scan", "verify", "run"])
     mode = parser.parse_args().mode

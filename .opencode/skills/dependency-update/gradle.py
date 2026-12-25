@@ -1,18 +1,51 @@
 """Kotlin DSL literal pins, Gradle's native strict SHA-256 inventory and age gate."""
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
-from registry import artifact_date, parallel, request, require, timestamp
+import gh_client
+from registry import artifact_date, parallel, require, timestamp
 
 XML = "gradle/verification-metadata.xml"
 WRAPPER = "gradle/wrapper/gradle-wrapper.properties"
 JAR = "gradle/wrapper/gradle-wrapper.jar"
 VERSION = r"(\d+(?:\.\d+){1,3})"
+
+
+def seed_distribution(root, home):
+    """Preload via gh instead of letting Gradle follow a public GitHub redirect."""
+    text = (root / WRAPPER).read_text().replace(r"\:", ":")
+    match = re.search(r"^distributionUrl=(https://services\.gradle\.org/distributions/"
+                      r"(gradle-" + VERSION + r"-bin)\.zip)$", text, re.M)
+    digest = re.search(r"^distributionSha256Sum=([a-f0-9]{64})$", text, re.M)
+    require(match and digest, "expected a pinned Gradle distribution")
+    url, name, version = match.groups()
+    for key, value in (("distributionBase", "GRADLE_USER_HOME"), ("zipStoreBase", "GRADLE_USER_HOME"),
+                       ("distributionPath", "wrapper/dists"), ("zipStorePath", "wrapper/dists")):
+        require(re.findall("^" + key + "=(.*)$", text, re.M) in ([], [value]), "custom wrapper path")
+    # Gradle's URL cache key; only SHA-256 verifies the archive.
+    number = int(hashlib.md5(url.encode(), usedforsecurity=False).hexdigest(), 16)
+    key = ""
+    while number:
+        number, digit = divmod(number, 36)
+        key = "0123456789abcdefghijklmnopqrstuvwxyz"[digit] + key
+    folder = home / "wrapper/dists" / name / key
+    archive = folder / (name + ".zip")
+    if (folder / (name + ".zip.ok")).is_file() and (folder / f"gradle-{version}/bin/gradle").is_file():
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=home) as tmp:
+        path = Path(tmp) / archive.name
+        gh_client.download("gradle/gradle-distributions", "v" + version, archive.name, path)
+        with path.open("rb") as stream:
+            require(hashlib.file_digest(stream, "sha256").hexdigest() == digest[1], "bad Gradle distribution")
+        path.replace(archive)
 
 
 def scan(root, config):
@@ -94,7 +127,9 @@ def apply(root, items, cutoff, state, command, config):
         if item["kind"] == "wrapper":
             text = re.sub(r"distributionSha256Sum=[a-f0-9]{64}",
                           "distributionSha256Sum=" + item["checksum"], text)
-            jar = request(f"https://raw.githubusercontent.com/gradle/gradle/v{v}/{JAR}")
+            data = json.loads(gh_client.api(f"repos/gradle/gradle/contents/{JAR}?ref=v{v}"))
+            require(data["encoding"] == "base64", "unexpected wrapper response")
+            jar = base64.b64decode(data["content"])
             require(hashlib.sha256(jar).hexdigest() == item["wrapperChecksum"], "bad wrapper")
             (root / JAR).write_bytes(jar)
             files.add(JAR)
