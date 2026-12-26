@@ -105,6 +105,14 @@ The runner owns Git, checks, fixes, exclusions and merging. Never rerun
 `run`, select versions, change files or merge by hand. For `blocked` or an
 unexpected exit, report and stop.
 
+After terminal `merged`, the orchestrating agent completes normal
+post-integration cleanup. Verify the primary default contains `merged`
+and the runner removed its disposable tree. For a PR verify its merged
+state, base, result and exact `head`; for local delivery the tip is `merged`.
+Reconcile only the run's `chore/deps-<report>` branch at that exact tip
+(remote for a PR, local otherwise). Verify absence or report what remains.
+Never put session operations in the runner or move into its temporary tree.
+
 ### `investigation-required` (exit 2)
 
 1. Confirm the JSON status **and** matching live `status` request. Report
@@ -202,7 +210,7 @@ On the default branch, fast-forward to the remote base and create a fresh
 remote collision. On another branch, check for unrelated commits before
 reusing it; if present, stop and ask.
 
-In OpenCode, leave the initial branch, commit and files intact. Record
+In OpenCode, leave the initial checkout intact during development. Record
 `git rev-parse --show-toplevel`, `git rev-parse --path-format=absolute --git-common-dir`
 and `git branch --list` before creation. Check that both tools below are
 available. Use two separate `execute` calls:
@@ -240,9 +248,22 @@ and report the path and problem. Never reset, force or fall back to the
 original checkout.
 
 Use the verified branch and the new worktree for base synchronization,
-edits, verification, publishing, CI fixes and merge. Keep the session there.
-Avoid local branch deletion or checkout during merge cleanup. For GitHub,
-pass `--repo <owner>/<repo>` to `gh pr merge` for remote-only cleanup.
+edits, verification, publishing, CI fixes and merge. Keep the session there
+through merge. For GitHub, pass `--repo <owner>/<repo>` and
+`--match-head-commit <verified-sha>` to `gh pr merge` without
+`--delete-branch`. Wait for actual merge, not just queue admission.
+Verify the merged PR's exact head SHA and target base, then confirm the
+resulting commit is on the freshly fetched base (use the squash commit,
+not head ancestry, for a squash).
+
+After every successful manual integration, the owning agent must complete
+normal post-integration cleanup. Safely fast-forward the clean primary
+default if behind. Return the active session to the primary checkout and
+verify its location and default branch before removing the
+task's clean, unshared worktree at the verified head. Delete only task-owned,
+unshared local and remote branches still at that head. Preserve pending,
+dirty, shared, changed or uncertain work. Verify and report cleanup and
+anything retained.
 
 ### Comprehensive manual updates
 
@@ -398,11 +419,14 @@ Proceed immediately when all required checks have completed successfully.
 Pending, skipped, cancelled or failed required checks block merging.
 
 ```bash
-gh pr merge <pr-number> --repo orange-buffalo/renalo --squash --delete-branch
+gh pr merge <pr-number> --repo orange-buffalo/renalo --squash --match-head-commit <verified-sha>
 ```
 
 For queued or delayed merging, use the same command with `--auto`. Inspect
 any refusal and respect branch protection. Wait for `gh pr view <pr-number>
 --json state,mergeStateStatus,url` to report `MERGED` before claiming success.
+Then complete the post-integration cleanup above using the checked PR head
+and the verified squash commit on `main`. Report the final session location
+and any worktree or branch retained.
 Include the fixed UTC cutoff, publication evidence, cooling releases,
 compatibility changes, CI outcome and any pending user decision in the report.

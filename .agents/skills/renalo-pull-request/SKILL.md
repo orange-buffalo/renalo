@@ -239,10 +239,13 @@ If any CI check fails:
 
 ### 9. Squash-Merge The Pull Request
 
-Only after all required checks pass, merge the pull request using squash:
+Verify the PR targets `main` in this repository and its head matches the
+local commit that passed all required checks. Defer branch deletion until
+after integration and session relocation.
 
 ```bash
-gh pr merge "$pr_number" --squash --delete-branch
+checked_head="$(git rev-parse HEAD)"
+gh pr merge "$pr_number" --repo orange-buffalo/renalo --squash --match-head-commit "$checked_head"
 ```
 
 Rules:
@@ -252,7 +255,7 @@ Rules:
 - If GitHub queues or delays an otherwise eligible merge, use squash auto-merge and wait for the final state:
 
 ```bash
-gh pr merge "$pr_number" --auto --squash --delete-branch
+gh pr merge "$pr_number" --repo orange-buffalo/renalo --auto --squash --match-head-commit "$checked_head"
 ```
 
 - If the PR cannot merge after successful checks, leave it open and report the exact unmet requirement.
@@ -265,16 +268,30 @@ Before reporting success, verify:
 ```bash
 git status --branch --short
 git log --oneline --decorate -n 5
-gh pr view "$pr_number" --json url,title,state,isDraft,mergeStateStatus
+gh pr view "$pr_number" --json url,title,state,isDraft,baseRefName,headRefName,headRefOid,mergeCommit,isCrossRepository
 ```
 
 Success criteria:
 
 - The working tree is clean.
-- The branch is pushed to origin.
+- The merged head matches the exact branch and checked commit published to origin.
 - The PR exists and has the expected title and body.
 - All required checks passed.
 - The PR was squash-merged and GitHub reports its state as `MERGED`.
 - The PR URL is captured for the final response.
 
 If any of these fail, stop and report the exact issue.
+
+### 11. Post-integration cleanup
+
+Verify the squash commit is reachable from freshly fetched `main` and
+fast-forward the clean, idle primary checkout safely. Return the session
+to that checkout and verify its location, repository and `main` before
+removing the task's clean, unshared worktree. Never remove the primary.
+
+Delete only task-owned branches still at the checked head, after checking
+other worktrees. Use an exact old-SHA check for local deletion and an
+explicit expected-SHA lease for remote deletion. GitHub may already have
+removed the remote branch. Preserve dirty, shared, changed or uncertain
+work. Verify the worktree and both task refs are gone and report the PR,
+final session location and any retained resources with reasons.
