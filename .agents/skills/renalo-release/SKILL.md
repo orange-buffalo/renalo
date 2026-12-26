@@ -1,24 +1,17 @@
 ---
 name: renalo-release
 description: >
-  Creates and finalizes a Renalo release automatically: verifies local and
-  GitHub state, creates the version tag and changelog, opens a draft
-  prerelease, waits for release CI, remediates trivial failures, and promotes
-  the successful release as the latest final GitHub release.
+  Renalo release procedure: versioning, changelog, immutable tags, draft
+  prereleases, CI evidence and final release verification.
 compatibility: "requires: gh CLI, git, Java 25, Bun 1.3+, Gradle wrapper"
 ---
 
 # Renalo Release Skill
 
-Use this skill when the user wants to create, publish, or finalize a Renalo release or run the local release workflow.
-
-This workflow is intentionally local, stateful, and automatic. Run it end to end without asking for routine confirmation. CI must not create tags or GitHub releases; CI publishes release container images when it sees a release version on `main`.
-
-Ask the user only when an error cannot be resolved safely or a non-trivial decision is required. In particular, do not ask the user to approve the generated changelog by default.
-
-## Context Requirement
-
-Use the full conversation and repository context when writing release notes, classifying CI failures, and deciding whether a remediation is trivial. Do not rely only on commit prefixes or the user's latest message when more precise context is available.
+These steps describe the mechanics of a Renalo release. They do not grant
+permission to create commits or tags, publish, rerun jobs or change code.
+Use only the steps within the authorized scope. CI publishes release container
+images for release versions on `main`; CI must not create tags or GitHub releases.
 
 ## Preconditions
 
@@ -45,7 +38,7 @@ Required state:
 - `origin/main` exists and is reachable.
 - Never release files that may contain secrets or local credentials.
 
-If local `main` is strictly behind `origin/main`, fast-forward automatically and recheck the clean state:
+If local `main` is strictly behind `origin/main`, synchronization requires a fast-forward and a clean-state recheck:
 
 ```bash
 git merge --ff-only origin/main
@@ -53,9 +46,9 @@ git merge --ff-only origin/main
 
 If local `main` is ahead of or has diverged from `origin/main`, stop and report the error. Do not push unknown local commits, rewrite `main`, or choose a reconciliation strategy without the user.
 
-## Automatic Release Loop
+## Release procedure
 
-A release attempt consists of creating a version and tag, crafting its changelog, pushing it, creating a draft prerelease, and waiting for CI. Repeat the attempt automatically when a trivial CI fix requires a new commit and therefore a new version.
+A release attempt consists of creating a version and tag, crafting its changelog, publishing the commit and tag, creating a draft prerelease, and verifying CI.
 
 Keep every created version tag immutable. Never move or delete a release tag, delete a failed release, or reuse a version after remediation.
 
@@ -118,7 +111,7 @@ fi
 
 Stop on any unexpected state. Do not manually edit the project version or invent a replacement tag.
 
-### 3. Craft the Changelog Automatically
+### 3. Prepare the Changelog
 
 Collect non-merge commits from the fixed baseline through the current release commit:
 
@@ -133,7 +126,7 @@ else
 fi
 ```
 
-Create the changelog without requesting approval:
+Use a temporary file for the changelog:
 
 ```bash
 notes_file="$(mktemp -t renalo-release-notes.XXXXXX.md)"
@@ -179,10 +172,8 @@ Formatting and classification rules:
 - Prefer and preserve pull request or issue references from commit subjects.
 - Rewrite conventional commit subjects into concise sentence-case entries with no trailing period.
 - Preserve the technical meaning, do not exaggerate impact, and do not invent unsupported behavior.
-- If a commit remains unclear after inspecting its diff and available context, omit it rather than asking the user to word it.
+- If a commit remains unclear after inspecting its diff, related issues, pull requests and documentation, omit it.
 - If there are no qualifying entries, still create a valid `## What's Changed` body with a concise factual summary supported by the commit range.
-
-The agent owns changelog quality. Ask the user only if accurate notes require a genuine product decision or unavailable information that cannot be determined from commits, diffs, pull requests, issues, documentation, or the conversation.
 
 ### 4. Push and Create the Draft Prerelease
 
@@ -239,33 +230,19 @@ Use artifacts, Playwright traces, local reproduction, and the smallest relevant 
 
 Examples include a runner outage, network timeout, package registry outage, or another clearly external one-off failure with no repository defect.
 
-- Rerun only failed jobs with `gh run rerun "$run_id" --failed`.
-- Wait for the rerun to finish and continue automatically when it succeeds.
-- Automatically rerun a distinct clearly transient failure at most twice. If it persists or its classification becomes uncertain, stop and ask the user rather than looping indefinitely.
-- A successful rerun keeps the same version and release attempt.
+For an authorized retry of the same commit, `gh run rerun "$run_id" --failed`
+targets only the failed jobs. Verify the new attempt's SHA and conclusion.
+A successful rerun keeps the same version and release attempt.
 
-#### Trivial Repository Fix
+#### Replacement after a code change
 
-A fix is trivial only when the root cause and correction are clear, narrowly scoped, preserve intended behavior, and require no meaningful product, security, data, compatibility, dependency, or architecture decision. Examples include an obvious typo, deterministic formatting error, missing generated update, or a small test/build correction whose intended result is already established.
-
-For a trivial fix:
-
-1. Apply the smallest correct change directly on local `main`.
-2. Run the smallest relevant local validation.
-3. Inspect `git status`, `git diff`, and recent history.
-4. Commit the fix with a Conventional Commit message and push it to `main`.
-5. Leave the failed tag and draft prerelease intact and unmodified for auditability.
-6. Return to **Create a Release Attempt**. The semver plugin must issue a new version and tag.
-7. Regenerate the changelog from the original fixed baseline so the replacement release includes both the intended release changes and the CI fix.
-8. Create another draft prerelease and wait for CI again.
-
-The final report must identify the failed version, failing CI job, root cause, files changed, validation performed, fix commit, replacement version, and both GitHub release URLs.
-
-#### Non-Trivial or Unclear Failure
-
-Stop and let the user decide when remediation is unclear or non-trivial. This includes changes to product behavior, authentication or security, database migrations or persisted data, public compatibility, dependency selection or downgrade, broad refactoring, test expectation changes without an established intended result, repeated flaky failures without a proven cause, or any need to rewrite published history.
-
-Report the evidence, root cause if known, available options, tradeoffs, current tags/releases, and a recommendation. Do not guess, mutate release history, or finalize a failing release.
+Preserve the failed tag and draft prerelease for auditability. A correction
+that changes the commit requires a new version and tag from the semver
+plugin. Once the validated fix is on `main`, a replacement release starts
+at **Create a Release Attempt** with the original changelog baseline. It
+requires its own draft prerelease and successful CI on the new commit.
+Report unresolved failures with the evidence and current release state.
+Never rewrite release history or finalize a failing release.
 
 ### 7. Promote the Successful Release
 
@@ -295,7 +272,7 @@ Success requires:
 - The final release has a publication time and URL.
 - The working copy is clean and local `main` matches `origin/main`.
 
-If promotion or verification fails, investigate and retry only when the correction is mechanical and safe. Otherwise stop and report the release as not finalized.
+If promotion or verification fails, inspect the actual GitHub state and report any unmet requirement.
 
 ## Final Report
 
@@ -309,4 +286,4 @@ After successful promotion, report:
 - For every repository remediation: failed version and release URL, failed job and root cause, fix and changed files, local validation, fix commit, replacement version, replacement release URL, and successful CI URL.
 - Any older failed draft prereleases intentionally retained for auditability.
 
-Do not call the workflow complete or the release published until GitHub verification confirms the successful attempt is the latest final release. Do not omit automatically resolved CI problems from the report.
+Do not call the workflow complete or the release published until GitHub verification confirms the successful attempt is the latest final release. Include resolved CI problems in the report.

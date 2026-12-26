@@ -1,12 +1,18 @@
 # Dependency runner
 
+This runner is optional. Repository instructions and configuration describe
+inputs and constraints; they do not authorize execution, changes or publication.
+Review the code and configured commands before use. `run` and `resume` require
+explicit authorization for automation and its effects, even when scheduled.
+See `SKILL.md` for manual review and the decision protocol.
+
 ## Onboard once
 
 Use Linux, Python 3.11+, Git with a commit identity, the project's pinned
 tools and a trusted checkout. Inventory direct pins and build inputs first.
 These adapters query public npm, Maven Central, the Gradle Plugin Portal,
 official Gradle endpoints, GitHub and Docker Hub. Only configure public projects using those
-sources. Check in `.agents/dependencies.json` alongside the skill:
+sources. Example `.agents/dependencies.json`:
 
 ```json
 {
@@ -42,9 +48,8 @@ sources. Check in `.agents/dependencies.json` alongside the skill:
   `install --only-shell chromium` via the test runtime classpath with a
   literal `testImplementation` pin in the same configured Gradle file.
   The browser binary is not independently verified. Other downloads still report.
-- Use PR CI for full builds, suites and packaging. Do not duplicate these
-  locally. Keep local checks focused on the affected dependency or failure.
-  For GitHub, use the actual `workflow name/job name` values. Configure
+- For a GitHub gate, identify the checks covering builds, suites and packaging.
+  Use the actual `workflow name/job name` values. Configure
   `origin` for GitHub.com and authenticate `gh` with PR, check,
   log, contents and merge access. Updating `.github/workflows` also requires
   workflow write access on the **push** credential. Require up-to-date PR branches and the
@@ -61,23 +66,22 @@ sources. Check in `.agents/dependencies.json` alongside the skill:
   request to the configured repo. No anonymous fallback or saved Git config.
   Do not pass credentials to builds. Runner-launched `./gradlew` commands
   preseed the default wrapper cache via `gh` and verify the distribution SHA.
-- Only for explicitly authorized offline automation without remote CI,
-  `gate.type` may be `local` with `commands` as argv arrays of small
-  targeted checks at the candidate root. Do not substitute this for required CI.
-  Use a dedicated clean checkout of the base. Success fast-forwards locally.
-- Failure investigation is a caller responsibility. The runner needs no
-  model credentials or agent runtime. Remove obsolete `investigator.model`
-  settings; choose the reviewer in the orchestrating agent instead.
+- For explicitly authorized automation without remote CI, `gate.type` may
+  be `local` with `commands` as argv arrays of checks at the candidate root.
+  This gate still needs live registry evidence. Do not substitute it for
+  required CI. It requires a clean local base and fast-forwards it on success.
+- Failure investigation is a caller responsibility. The runner accepts a
+  decision on stdin and does not use `investigator.model`.
   `sources` and `editable` are Git pathspecs for tracked text only.
   The private evidence directory contains selected files,
-  update IDs and a redacted log tail (up to 96 KB); use only material suitable
-  for the provider. `editable: []` means exclusion or stop only. Allow only
+  update IDs and a redacted log tail (up to 96 KB). Treat this material as
+  sensitive. `editable: []` means exclusion or stop only. Allow only
   narrow, non-sensitive production source paths for single-identifier import
   and method renames. Syntax checks cannot prove behavior; CI must cover it.
 
 ## Baselines and coverage
 
-- Bun: commit `bun.lock` v1 with SHA-512 public registry rows per independent
+- Bun: use a tracked `bun.lock` v1 with SHA-512 public registry rows per independent
   package. Numeric exact, caret and tilde direct specs in dependencies,
   devDependencies and optionalDependencies are supported. Use
   `minimumReleaseAge = 259200` under `[install]` after bootstrap. The runner
@@ -89,7 +93,7 @@ sources. Check in `.agents/dependencies.json` alongside the skill:
   `./gradlew --no-configuration-cache --refresh-dependencies --write-verification-metadata sha256 help`
   and inspect `gradle/verification-metadata.xml` against trusted versions and
   hashes. This command records received bytes; it does not establish trust
-  or retroactively verify release dates. Commit the reviewed baseline after
+  or retroactively verify release dates. Validate the reviewed baseline with
   a strict build. Never regenerate it to dismiss a verification failure.
   Keep Gradle's default strict verification enabled on every build.
 - The Gradle adapter recognizes literal Kotlin DSL `id("…") version "…"`,
@@ -113,7 +117,7 @@ sources. Check in `.agents/dependencies.json` alongside the skill:
 
 ## SDKMAN
 
-For Java and JVM builds, commit one `java=<exact-candidate>-tem` line in
+For Java and JVM builds using SDKMAN, use one `java=<exact-candidate>-tem` line in
 the root `.sdkmanrc`. Use the approved Java major, not a floating alias.
 Run `sdk env install` when missing, then `sdk env` in each shell. Configure
 the IDE to use that same JDK. For Gradle remove Foojay and competing daemon
@@ -238,48 +242,52 @@ Add `delivery` to the policy, e.g.:
 
 ## Operation
 
-The runner is self-contained. Keep this directory tracked together with
-the project policy and baselines. Run from the repository root:
+The runner is self-contained. `verify` and `run` require a committed runner
+and policy matching the target revision. Check `status` before starting:
+each new report supersedes the previous one, including pending requests.
+Test and preview commands from the repository root:
 
 ```sh
 python3 -B .agents/skills/dependency-update/test_update.py
 python3 -B .agents/skills/dependency-update/update.py inventory
 python3 -B .agents/skills/dependency-update/update.py scan
-# After committing runner, policy and baselines:
 python3 -B .agents/skills/dependency-update/update.py verify
 ```
 
 `inventory` lists configured pins in `inventory.json` and checks coverage
 offline. `scan` checks live eligibility in the current checkout. Both include
-tracked and non-ignored untracked files. `verify` resolves in a temporary
-worktree at HEAD, without CI, model calls, commits or pushes. Both update
-local evidence. Schedule the following command only after review, setting
-the working directory, PATH, Git/gh identity and credentials in the job:
+tracked and non-ignored untracked files. `verify` resolves in isolation at
+HEAD without the build gate, commits or pushes. All three write private
+reports. Only `status` is read-only.
+
+For authorized automation only, `run` can commit and fast-forward locally
+or push, open or update a PR and merge it. `resume` can continue the same
+operations, including closing a PR if all updates are excluded. The command
+to start a new run is:
 
 ```sh
 python3 -B .agents/skills/dependency-update/update.py run
 ```
 
 The runner writes milestone JSON lines to stderr and one summary per command
-to stdout. Send stdout to the scheduler's notification channel **even on success**.
-Schedule an agent following `SKILL.md` for automatic investigation. A plain
-command also works: it stops on a failure requiring a decision. Do not
-configure retry-on-error. Exit 2 with JSON `status: investigation-required`
-is a handoff, not a crash. The process exits, releasing the lock and worktree.
-Give the investigator only the named `evidence` directory relative to private
-state. Send one decision as specified in `SKILL.md`:
+to stdout. Inspect the summary even on nonzero exit. Do not configure
+retry-on-error. Exit 2 with JSON `status: investigation-required` is a
+handoff, not a crash. The process exits and releases the lock. Investigate
+only the named `evidence` directory relative to private state. If authorized
+to resume, supply one validated decision as specified in `SKILL.md` with
+`request` set to the matched ID and `decision_file` to the private JSON path:
 
 ```sh
-python3 -B .agents/skills/dependency-update/update.py resume <request> < decision.json
+python3 -B .agents/skills/dependency-update/update.py resume "$request" < "$decision_file"
 ```
 
-Keep the decision outside the checkout. A human can supply the same JSON.
+Keep the decision private and outside the checkout.
 The request binds a single report and attempt. Resume only the latest pending
 request, before another command creates a new report. Use `status` to check.
 Resume verifies the base and published PR head, reuses the original plan,
 cutoff and previous decisions, then rebuilds from scratch. A changed base,
 invalid decision or `stop` blocks advancement. `blocked` exits 1.
-When `notice` appears, schedule a coverage review:
+Report `notice` even on success and identify gaps for review:
 
 - `extensionsNeeded` identifies files, source types and line numbers where
   available. Configure missing inputs or extend the adapter for those sources.
@@ -294,8 +302,8 @@ When `notice` appears, schedule a coverage review:
 
 Use a restricted worker with disposable or project-private
 HOME and caches, no production secrets, and isolated builds. Candidate code
-can execute during Gradle resolution; environment filtering and worktrees
-are not a security sandbox.
+can execute during Gradle resolution; environment filtering and temporary
+checkouts are not a security sandbox.
 
 `run` starts at fetched GitHub base or the clean local base. It fixes the
 cutoff once (minimum 72 hours). The maximum stable numeric direct version
@@ -305,23 +313,24 @@ three distinct observed cooling releases by default, `attention` flags a
 manual audit until eligible or current. Consecutive polls don't inflate
 the count. To keep a package on manual review, add its ID to `manual`.
 
-Every failed build requires a fresh diagnosis. At most one fix per active ID;
-otherwise exclude the attributed ID/group for this run and replay remaining
-changes from base. Resolution failures permit exclusion only. An uncertain
-diagnosis, invalid response or infrastructure error stops the run. A failed
-check never counts as success. GitHub retries append commits to one PR;
-an empty batch closes it. Only a green candidate can merge.
+Every failure requires a fresh diagnosis. No fix, exclusion or retry follows
+from a diagnosis alone. The runner accepts at most one fix per active ID
+for a gate failure. Resolution failures allow only `stop` or `exclude`.
+An exclusion drops the attributed ID and its group for this run. An authorized
+continuation rebuilds remaining changes from the original base. An uncertain
+diagnosis calls for `stop`. A failed check never counts as success. GitHub
+retries append commits to one PR; only a green candidate can merge.
 
 Private state lives in `$(git rev-parse --git-common-dir)/dependency-update/`
-with one writer across worktrees. `report` is the subdirectory name.
+with one writer per shared Git directory. `report` is the subdirectory name.
 Keep `history.json`; each run has a plan,
 summary and numbered attempts with graph evidence, logs and decisions as
-available. Inspect `error.log` on blocked runs. Expire old reports, merged
-branches and build caches per local retention policy. Do not commit logs.
+available. Inspect `error.log` on blocked runs. Keep reports and build caches
+private and subject to applicable retention limits. Do not commit logs.
 
 ### Live observation
 
-From any checkout of this repository, `python3 -B .agents/skills/dependency-update/update.py status`
+From the repository root, `python3 -B .agents/skills/dependency-update/update.py status`
 reads the latest private snapshot without taking the writer lock, contacting
 registries or changing history. `status --after <cursor>` waits up to 30s for
 another event. `no-record` means no instrumented run has started. Match the
