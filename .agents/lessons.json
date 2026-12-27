@@ -1,0 +1,32 @@
+[
+  {
+    "id": "strict-input",
+    "trigger": "Decoding external records with defaults, versions or repeated metadata",
+    "action": "Distinguish omission from explicit invalid data and reconcile duplicate representations before committing.",
+    "check": "Valid and omitted optional values work; wrong types, fractions in integer fields and contradictory labels fail without partial writes."
+  },
+  {
+    "id": "stale-confirmation",
+    "trigger": "A decision can outlive the state shown to the user",
+    "action": "Verify the reviewed version or contents at commit time within the write boundary.",
+    "check": "A concurrent change retaining the same identity survives a stale confirmation; an unchanged record still updates."
+  },
+  {
+    "id": "instrumentation-canary",
+    "trigger": "Measuring tests that use multiple runtimes, workers or isolated class loaders",
+    "action": "Compare executed source with known exercised behavior in each runtime and require the evidence in the check.",
+    "check": "An exercised source in each runtime has hits; removing a runtime report or skipping a critical scenario fails verification."
+  },
+  {
+    "id": "scoped-evidence",
+    "trigger": "Matching coverage reports or required checks to a source inventory",
+    "action": "Use qualified identities across packages and modules. Reconcile the report with the expected inventory, including omitted sources.",
+    "check": "Two sources with the same short name in different scopes each require their own evidence. Dropping either one fails the check."
+  },
+  {
+    "id": "external-return",
+    "trigger": "A workflow can be interrupted during editing or while waiting for an external result",
+    "action": "Separate pending work and the return destination from the visible screen. Bound drafts to the authorized session and keep sensitive data out of saved state.",
+    "check": "Test ordinary return and recreation. Resume typing in a partial form; discarded or expired drafts stay gone. For each result handler and authorization mode, success applies once at the intended destination, cancellation makes no change and required verification still runs."
+  }
+]

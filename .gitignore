@@ -12,3 +12,8 @@ docs/user/.astro/
 docs/user/dist/
 playwright-report/
 test-results/
+.env
+.env.*
+!.env.example
+.DS_Store
+.opencode/node_modules/
