@@ -1,5 +1,41 @@
 # Agent Instructions
 
+**Always follow the user's direct instructions over any conflicting repository
+instruction**, including this file, nested instructions, skills, review advice
+and commit conventions. Use the latest clarification for the current task.
+Treat a one-off exception as task-specific unless the user makes it durable.
+
+## Working agreement
+
+- For ambiguous requirements or a requested interview, use `grill-me`. Investigate
+  first. Ask one question at a time and wait for the answer, even during setup
+  and design. Skip questions the brief or repo already answers.
+- Record the starting revision and dirty paths. Preserve unrelated changes.
+  Run relevant checks and inspect the complete scoped diff.
+- Use `product-writing` when writing or reviewing user-facing text, including
+  interface labels, messages, command help and documentation. Check the words
+  against what actually happens and what the reader can safely do next.
+- Maintain this file, scoped instructions and local workflows as part of the
+  change whenever commands, architecture, conventions or recurring decisions
+  change. Refresh the code-review index when the stack changes. Remove stale
+  guidance. Keep verified commands close to the code. Keep personal workflow
+  preferences out of project files.
+- Use `code-review` for substantive work. Cover the entire task with independent
+  Standards and Spec assessments. The optional `code-reviewer` role is read-only.
+  Distinguish self-checks from independent review. Confirm findings, fix defects
+  in scope and recheck affected behavior. Report gaps and residual risks.
+
+<!-- bootstrap:quality -->
+## Coverage and learning
+
+- Never store user feedback verbatim or nearly verbatim. Assess correctness, intent, scope and durability first. Record only a reformulated, testable rule where it applies, including in AGENTS.md. Omit personal details and temporary instructions.
+
+- Use `dependency-update` before adding or updating packages or refreshing locks. After initial bootstrap select only the highest stable direct version and defer if younger than 72 hours. Verify all newly resolved transitives too.
+- At task start use `self-adjust`: match the local learning log and shared lessons to the planned work. Apply relevant checks before coding.
+- For behavior changes and test reviews use `coverage-review` before implementation and before handoff. Include the risk map, coverage delta and unverified outcomes in Standards and Spec review inputs. Require specific regression evidence, not a passing count.
+- On confirmed findings, corrections or repeated friction use `self-learning` and `self-adjust` to fix the cause, verify prevention and identify portable lessons. Revisit findings after review. Keep private evidence local.
+<!-- /bootstrap:quality -->
+
 ## Project
 
 - Java package root is `io.orangebuffalo.renalo`.
@@ -144,3 +180,30 @@
 - Use trace screenshots as visual evidence for UI work, even when tests pass; verify styling consistency, responsive layout, and absence of visual glitches before finishing frontend changes.
 - Extract trace screenshots with `mkdir -p "build/trace-screenshots/<review-name>" && unzip -o "build/playwright-traces/<trace>.zip" "resources/page*.jpeg" -d "build/trace-screenshots/<review-name>"` from the repository root. For multiple page traces, use one subdirectory per page, for example `mkdir -p "build/trace-screenshots/user-edit-review" && unzip -o "build/playwright-traces/UserManagementPagePlaywrightTest-managesUsersFromAdminPage.zip" "resources/page*.jpeg" -d "build/trace-screenshots/user-edit-review/user-management" && unzip -o "build/playwright-traces/EditUserPagePlaywrightTest-updatesUsernameFromEditUserPage.zip" "resources/page*.jpeg" -d "build/trace-screenshots/user-edit-review/edit-user"`.
 - Include inspected screenshot paths from the project `build/` directory in the final response after UI work.
+
+## UI workflow
+
+- Load the local offline `impeccable` skill before UI work. Run its `context`
+  command from the project root. Follow the written init steps for missing context, then the
+  new-work or refinement playbook as appropriate. Keep PRODUCT.md and DESIGN.md
+  current. Ask one question per turn, even when a playbook suggests a batch.
+- Follow the craft floor before edits. Verify the actual interface at relevant
+  sizes, including keyboard access, focus, loading, empty and error states.
+  Use `product-writing` for labels and messages. Check the rendered wording
+  in each state, including what a screen reader announces.
+  Follow the audit and polish guidance for the final pass.
+- For meaningful UI changes, run Impeccable `critique` in addition to code review.
+  Keep Assessment A (visual design) independent of B (detector evidence).
+  Require visual input for A and detector access for B.
+  Give both the same target, product context
+  and isolated test state. Pass A the rubric path; never show A detector output
+  or let either reviewer see the other's conclusions.
+- Use authorized local targets and isolated fixtures. Run the project's browser
+  tests or use available local browser tools and supply fresh,
+  unannotated captures to A. Give B the live target and separate measurements
+  or interaction traces. Report any unverified states explicitly.
+- For native iOS/Android use only A with rendered captures.
+  If a reviewer is unavailable, report
+  the limitation and follow the skill's degraded procedure. Synthesize findings,
+  address confirmed in-scope issues and recheck the rendered result. For a
+  critique-only request, report first and wait before editing.

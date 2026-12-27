@@ -1,0 +1,108 @@
+#!/usr/bin/python3 -I
+"""Modified offline launcher: provision the pinned detector only on a cache miss."""
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+FORK = "orange-buffalo/impeccable"
+ASSET = "offline-linux-x64.tar.gz"
+PIN = {'source': 'f56ed1d6edb49aaf4ae5161721acf6173ca1ff79', 'release': {'tag': 'offline-v1.0.1', 'sha256': '6adb0404241fa8ff6387df6187aeaaa76cf8294693ec5cbea5163f50fc69930e'}, 'engine': '2d673b902f1d33f0aa7c8aec172cebe01d74f91db1259cc174368ff92f5f6ff8', 'compressed': '83d7fc68bd4175dec9b85e3997a8ed5a192c27a7c08a392d6736720234be04ef'}
+
+
+def read_archive(archive, pin):
+    with archive.open("rb") as src:
+        data = src.read(20 * 1024**2 + 1)
+    if len(data) > 20 * 1024**2 or hashlib.sha256(data).hexdigest() != pin["sha256"]:
+        raise ValueError("Offline UI archive does not match its pinned SHA-256")
+    return data
+
+
+def download(tmp, info):
+    pin = info["release"]
+    tag = pin["tag"]
+    if not re.fullmatch(r"offline-v\d+\.\d+\.\d+", tag):
+        raise ValueError("Expected exact offline release tag")
+    archive = Path(tmp) / ASSET
+    subprocess.run(["gh", "release", "download", tag, "--repo", FORK,
+                    "--pattern", ASSET, "--dir", tmp], check=True, timeout=120,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    read_archive(archive, pin)
+    subprocess.run(["gh", "attestation", "verify", str(archive), "--repo", FORK,
+                    "--signer-workflow", FORK + "/.github/workflows/release.yml",
+                    "--source-digest", info["source"], "--source-ref", "refs/tags/" + tag,
+                    "--deny-self-hosted-runners"], check=True, timeout=120,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    return archive
+
+
+def verified_engine(archive, pin):
+    data = read_archive(archive, pin["release"])
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        member, = [entry for entry in tar if entry.name.removeprefix("./") == "skill/scripts/engine.gz"]
+        if not member.isfile() or member.issparse() or not 0 < member.size <= 16 * 1024**2:
+            raise ValueError("Invalid detector in release")
+        with tar.extractfile(member) as src:
+            compressed = src.read()
+    if hashlib.sha256(compressed).hexdigest() != pin["compressed"]:
+        raise ValueError("Offline detector archive integrity check failed")
+    data = gzip.decompress(compressed)
+    if hashlib.sha256(data).hexdigest() != pin["engine"]:
+        raise ValueError("Offline detector integrity check failed")
+    return data
+
+
+def cached_engine(pin):
+    cache = Path(__file__).resolve().parent / ".cache"
+    cache.mkdir(mode=0o700, exist_ok=True)
+    if cache.is_symlink() or not cache.is_dir():
+        raise ValueError("Invalid detector cache")
+    path = cache / (pin["release"]["sha256"] + ".tar.gz")
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("Invalid cached detector")
+    if path.exists():
+        return verified_engine(path, pin)
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        archive = download(tmp, pin)
+        data = verified_engine(archive, pin)
+        archive.replace(path)
+        return data
+
+
+def main():
+    if sys.argv[1:] == ["context"]:
+        print(json.dumps({p: Path(p).is_file() for p in ("PRODUCT.md", "DESIGN.md")}))
+        return
+    if sys.platform != "linux" or platform.machine() != "x86_64" or not hasattr(os, "memfd_create"):
+        raise SystemExit("Offline detector requires Linux x86-64 with memfd support")
+    import fcntl
+    import resource
+
+    try:
+        data = cached_engine(PIN)
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
+        raise SystemExit(f"Detector unavailable: {error}") from error
+    fd = os.memfd_create("impeccable-offline", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    with os.fdopen(fd, "wb", closefd=False) as f:
+        f.write(data)
+    fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW |
+                fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+    for key, cap in ((resource.RLIMIT_CPU, 15), (resource.RLIMIT_AS, 512 * 1024**2),
+                     (resource.RLIMIT_CORE, 0)):
+        soft, hard = resource.getrlimit(key)
+        limit = min(x for x in (cap, soft, hard) if x != resource.RLIM_INFINITY)
+        resource.setrlimit(key, (limit, limit))
+    os.execve(fd, ["impeccable-offline", *sys.argv[1:]], {})
+
+
+if __name__ == "__main__":
+    main()

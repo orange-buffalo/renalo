@@ -1,0 +1,18 @@
+{
+  "source": "f56ed1d6edb49aaf4ae5161721acf6173ca1ff79",
+  "upstream": "46fe6de8d5e75961bf8c950f2b6126ca9044c7a6",
+  "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "lock": "75cd4c63d489d6aa6470d090ff671628e49909bafb380069038deac4fdb0ce54",
+  "engine": "2d673b902f1d33f0aa7c8aec172cebe01d74f91db1259cc174368ff92f5f6ff8",
+  "files": {
+    "LICENSE": "02bb8c3b4e70190e3986c0404ad2fd8d639b4f534252d82379cc1b502b6d1812",
+    "NOTICE.md": "8c71f64b2cfcfedcb927ae7e3ef2220279f5c516611d3f5487b291add8cc1308",
+    "licenses.txt.gz": "7ae583ed7be73e3715b4ea50384f0ddf65dbb06c173c79e71f46116e6ab140d3",
+    "skill/SKILL.md": "fe11d1d745dae1a78f964f0d6e9ce600e3e197f51c3b407762c86450ea4c4065",
+    "skill/reference/craft-floor.md": "f4d1aeae340986ba85cd3fa3850d03b1860d82f8c2d5ae11e38d914bafd0371b",
+    "skill/reference/critique-rubric.md": "1b9d9c92bb6efa0cd1d885f6cd7339a72a43b1444b8c5c9389ed39a8cb900675",
+    "skill/reference/critique.md": "88d4867bc224ecba0c5642e933fb5b11a6c1a439faec7cccbff67db73a93142f",
+    "skill/scripts/engine.gz": "83d7fc68bd4175dec9b85e3997a8ed5a192c27a7c08a392d6736720234be04ef",
+    "skill/scripts/impeccable": "6813ec4f2d29ee9a66d57112239824280c2347d666ea72d4f71480f0f047d57b"
+  }
+}
