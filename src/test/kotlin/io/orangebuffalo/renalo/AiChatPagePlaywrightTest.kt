@@ -816,7 +816,7 @@ class AiChatPagePlaywrightTest : IntegrationTestSupport() {
                     .setBody(
                         """
                             {"v":1,"seq":1,"type":"turn.started"}
-                            {"v":1,"seq":2,"type":"assistant.delta","text":"## Safe response\n<script>window.__unsafeMarkdownExecuted = true</script>\n![tracker](https://example.com/tracker.png)\n[Unsafe link](javascript:alert('unsafe'))\n[Allowed link](https://example.com/details)\n```mermaid\nflowchart TD\nA[Safe source] --> B[Rendered diagram]\nclick A \"javascript:window.__unsafeMermaidExecuted = true\"\n```"}
+                            {"v":1,"seq":2,"type":"assistant.delta","text":"## Safe response\n<script>window.__unsafeMarkdownExecuted = true</script>\n![tracker](https://example.com/tracker.png)\n[Unsafe link](javascript:alert('unsafe'))\n[Allowed link](https://example.com/details)\n```mermaid\nflowchart TD\nA[Safe source] --> B[Rendered]\nclick A \"javascript:window.__unsafeMermaidExecuted = true\"\n```"}
                             {"v":1,"seq":3,"type":"turn.completed"}
                         """.trimIndent() + "\n",
                     ),
@@ -838,7 +838,7 @@ class AiChatPagePlaywrightTest : IntegrationTestSupport() {
         assertThat(assistantMessage.locator("[data-streamdown='link']")).containsText("Allowed link")
         val mermaidDiagram = assistantMessage.locator("[data-streamdown='mermaid'] svg.flowchart")
         assertThat(mermaidDiagram).isVisible()
-        assertThat(mermaidDiagram).containsText("Rendered diagram")
+        assertThat(mermaidDiagram).containsText("Rendered")
         mermaidDiagram.locator("a").count().shouldBe(0)
         page.evaluate("window.__unsafeMarkdownExecuted === true").shouldBe(false)
         page.evaluate("window.__unsafeMermaidExecuted === true").shouldBe(false)
