@@ -836,7 +836,7 @@ class AiChatPagePlaywrightTest : IntegrationTestSupport() {
         assistantMessage.locator("img").count().shouldBe(0)
         assistantMessage.getByRole(AriaRole.LINK).count().shouldBe(0)
         assertThat(assistantMessage.locator("[data-streamdown='link']")).containsText("Allowed link")
-        val mermaidDiagram = assistantMessage.locator("[data-streamdown='mermaid'] svg")
+        val mermaidDiagram = assistantMessage.locator("[data-streamdown='mermaid'] svg.flowchart")
         assertThat(mermaidDiagram).isVisible()
         assertThat(mermaidDiagram).containsText("Rendered diagram")
         mermaidDiagram.locator("a").count().shouldBe(0)
