@@ -28,11 +28,7 @@ import { loadStoredAccountId, storeAccountId } from "@/utils/accountSelection";
 import { formatMoneyInput, parseMoneyInput } from "@/utils/money";
 
 type RecurrenceScheduleOption =
-  | "DAILY"
-  | "WEEKLY"
-  | "BIWEEKLY"
-  | "MONTHLY"
-  | "CUSTOM";
+  "DAILY" | "WEEKLY" | "BIWEEKLY" | "MONTHLY" | "CUSTOM";
 type RecurrenceIntervalOption = NonNullable<
   SaveTransaction["recurrence"]
 >["interval"];

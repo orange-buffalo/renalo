@@ -12,7 +12,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: Download and verify Bun
@@ -25,7 +25,7 @@ jobs:
           printf '%s  %s\n' 'a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e' "$bun_zip" | sha256sum --check
           unzip -q "$bun_zip" -d "$RUNNER_TEMP"
           install -Dm755 "$RUNNER_TEMP/bun-linux-x64/bun" "$HOME/.bun/bin/bun"
-      - uses: oven-sh/setup-bun@v2.2.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.5.0"
       - name: Activate project JDK
@@ -48,7 +48,7 @@ jobs:
         run: ./gradlew build
       - name: Upload Playwright traces
         if: failure()
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-traces
           path: build/playwright-traces/**/*.zip
