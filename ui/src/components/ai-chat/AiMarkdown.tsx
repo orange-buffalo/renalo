@@ -27,7 +27,9 @@ export function AiMarkdown({ children, isStreaming = false }: AiMarkdownProps) {
       disallowedElements={["img"]}
       lineNumbers={false}
       linkSafety={{ enabled: true }}
-      mermaid={{ config: { securityLevel: "strict" } }}
+      mermaid={{
+        config: { layout: "dagre", look: "classic", securityLevel: "strict" },
+      }}
       mode={isStreaming ? "streaming" : "static"}
       isAnimating={isStreaming}
       plugins={plugins}
