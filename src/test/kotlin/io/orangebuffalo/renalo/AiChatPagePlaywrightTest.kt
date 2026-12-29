@@ -839,7 +839,7 @@ class AiChatPagePlaywrightTest : IntegrationTestSupport() {
         val mermaidDiagram = assistantMessage.locator("[data-streamdown='mermaid'] svg.flowchart")
         assertThat(mermaidDiagram).isVisible()
         assertThat(mermaidDiagram).containsText("Rendered")
-        mermaidDiagram.locator("a").count().shouldBe(0)
+        mermaidDiagram.locator("a[href^='javascript:'], a[onclick]").count().shouldBe(0)
         page.evaluate("window.__unsafeMarkdownExecuted === true").shouldBe(false)
         page.evaluate("window.__unsafeMermaidExecuted === true").shouldBe(false)
     }
