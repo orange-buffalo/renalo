@@ -10,10 +10,10 @@
     "sdkman": true,
     "testcontainers": {
       "version": "2.0.5",
-      "selectors": "30a8ca05518689fc51c07bb4741557ca0ed8a2a528716fbc975008896d6e404e",
+      "selectors": "f435284ae6b765bce5a71a995970b0088588f6d77ffec43b3bc69592c1f2cc99",
       "images": [
         "testcontainers/ryuk:0.14.0@sha256:7c1a8a9a47c780ed0f983770a662f80deb115d95cce3e2daa3d12115b8cd28f0",
-        "alpine:3.17@sha256:8fc3dacfb6d69da8d44e42390de777e48577085db99aa4e4af35f483eb08b989"
+        "alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
       ]
     },
     "images": [
