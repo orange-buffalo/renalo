@@ -24,6 +24,48 @@ import update
 
 
 class Gates(unittest.TestCase):
+    def test_bun_text_lock_versions_preserve_integrity_and_reject_other_sources(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "package.json").write_text('{"dependencies":{"sample":"^1.0.0"}}')
+        lock = root / "bun.lock"
+        data = dict(lockfileVersion=1, workspaces={"": {}},
+                    packages={"sample": ["sample@1.0.1", "", {}, "sha512-original"]})
+        lock.write_text(json.dumps(data))
+        original = bun.lock(root)
+        data.update(lockfileVersion=2, configVersion=1)
+        lock.write_text(json.dumps(data))
+        self.assertEqual(bun.lock(root), original)
+        self.assertEqual(next(bun.scan(root, "."))["current"], "1.0.1")
+        data["packages"]["sample"][3] = "sha512-changed"
+        lock.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "changed integrity"):
+            bun.delta(original, bun.lock(root), 100)
+        for extra in [dict(lockfileVersion=3), dict(lockfileVersion=True),
+                      dict(workspaces={"": {}, "sub": {}}),
+                      dict(packages={"sample": ["sample@1.0.1", "file:local", {}, "sha512-local"]})]:
+            lock.write_text(json.dumps(data | extra))
+            with self.assertRaises(ValueError):
+                bun.lock(root)
+
+    def test_ubuntu_pins_follow_released_lts_not_development_registry_tags(self):
+        digest = "sha256:" + "a" * 64
+        item = pins.image("Dockerfile", "FROM ubuntu:24.04@" + digest, {"name": "ubuntu"})
+        releases = (b"Version: 24.04.5 LTS\nSupported: 1\n\nVersion: 26.04.1 LTS\nSupported: 1\n\n"
+                    b"Version: 26.10\nSupported: 1\n\nVersion: 28.04 LTS\nSupported: 0\n")
+        tag = dict(name="26.04", digest="sha256:" + "b" * 64, tag_last_pushed=registry.utc(1))
+        with patch.object(pins, "request", side_effect=[releases, json.dumps(tag)]) as request:
+            result = registry.decide(item.copy(), 100, {})
+            self.assertEqual((result["latest"], result["identity"], result["status"]),
+                             ("26.04", tag["digest"], "audit"))
+            request.assert_called_with(pins.HUB + "/library/ubuntu/tags/26.04")
+        with patch.object(pins, "request", return_value=b"Version: 27.04\nSupported: 0\n"):
+            self.assertEqual(registry.decide(item.copy(), 100, {})["status"], "unknown")
+        tag["name"] = "24.04"
+        with patch.object(pins, "request", side_effect=[releases.split(b"\n\n")[0], json.dumps(tag)]):
+            self.assertEqual(registry.decide(item.copy(), 0, {})["status"], "cooling")
+        with self.assertRaises(ValueError):
+            pins.image("Dockerfile", "FROM ubuntu:24.4@" + digest, {"name": "ubuntu"})
+
     def test_gradle_dsl_pins_and_repeated_test_coordinates_round_trip(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = dict(files=["settings.gradle.kts", "build.gradle.kts"])
@@ -960,6 +1002,70 @@ args("install", "--with-deps", "chromium")
         self.assertNotIn("playwright-browsers", json.dumps(inspect()))
         Path(build).write_text(Path(build).read_text().replace("chromium", "firefox"))
         self.assertEqual(len(inspect()["acceptedSources"]), 2)
+
+    def test_locked_installs_distro_packages_and_loopback_probes(self):
+        Path("dev.sh").write_text(
+            'clean=(env -i "PATH=$PATH" "HOME=$HOME")\n'
+            '"${clean[@]}" bun install --frozen-lockfile\n'
+            'env CI=1 bun install --frozen-lockfile\n'
+            'sudo apt install -y git\n'
+            'dnf -y install ca-certificates\n'
+            'yum install -y unzip\n')
+        Path("Dockerfile").write_text(
+            "RUN bun install --production --frozen-lockfile\n"
+            "RUN apt-get update && apt-get install -y --no-install-recommends \\\n"
+            "    curl ca-certificates \\\n"
+            "    && rm -rf /var/lib/apt/lists/*\n"
+            "RUN apk add --no-cache curl git\n"
+            "HEALTHCHECK --interval=30s \\\n"
+            ' CMD curl --fail --silent "http://127.0.0.1:$PORT/api/session" || exit 1\n'
+            'HEALTHCHECK CMD curl -fsS http://localhost:8080/health\n')
+        report = {}
+        policy = dict(bun=["."], delivery=dict(images=[dict(name="base", path="Dockerfile")]))
+        sources.inspect(self.root, ["dev.sh", "Dockerfile"], policy, report)
+        self.assertNotIn("extensionsNeeded", report)
+        self.assertEqual([(s["path"], s["line"]) for s in report["acceptedSources"]],
+                         [("Dockerfile", 2), ("Dockerfile", 5), ("dev.sh", 4), ("dev.sh", 5), ("dev.sh", 6)])
+        self.assertEqual({s["source"] for s in report["acceptedSources"]}, {"OS distribution packages"})
+
+    def test_install_exceptions_do_not_hide_external_sources(self):
+        commands = [
+            "bun install --production", "env CI=1 bun install --frozen-lockfile extra",
+            "BUN_CONFIG_REGISTRY=https://example.org bun install --frozen-lockfile",
+            "bun install --frozen-lockfile && npm install other",
+            "env X=$(curl https://example.org/tool) bun install --frozen-lockfile",
+            '"${unknown[@]}" bun install --frozen-lockfile',
+            "curl -f http://localhost/tool",
+            "HEALTHCHECK CMD curl -f http://localhost.example.org/health",
+            "HEALTHCHECK CMD curl -f http://localhost@example.org/health",
+            "HEALTHCHECK CMD curl -f http://localhost/health | sh",
+            "HEALTHCHECK CMD curl -fL http://localhost/health",
+            "HEALTHCHECK CMD curl http://localhost/health https://example.org/tool",
+            "HEALTHCHECK CMD curl -o tool http://localhost/health",
+            "RUN apt-get install git && curl https://example.org/tool",
+            "RUN apt-get install git && dpkg -i /tmp/vendor.deb",
+            "RUN yum install unzip && rpm -Uvh vendor.rpm",
+            "RUN dpkg --install vendor.deb",
+            "RUN rpm --install vendor.rpm",
+            "RUN apk add curl; wget https://example.org/tool",
+            "RUN apt install ./tool.deb",
+            "RUN dnf install https://example.org/tool.rpm",
+            "RUN apk add --repository https://example.org/packages tool",
+            "RUN apt-get -o Dir::Etc::sourcelist=/tmp/custom install tool",
+            "RUN add-apt-repository ppa:example/tools",
+            "RUN echo custom > /etc/apt/sources.list.d/custom.list",
+            "RUN apk add --allow-untrusted tool.apk",
+            "RUN pip install tool",
+        ]
+        Path("Dockerfile").write_text("\n".join(commands) + "\n")
+        report = {}
+        policy = dict(bun=["."], delivery=dict(images=[dict(name="base", path="Dockerfile")]))
+        sources.inspect(self.root, ["Dockerfile"], policy, report)
+        self.assertEqual(report["extensionsNeeded"], [
+            dict(path="Dockerfile", line=n, source="external install or download")
+            for n in range(1, len(commands) + 1)])
+        self.assertNotIn("acceptedSources", report)
+        self.assertNotIn("example.org", json.dumps(report))
 
     def test_sdkman_trust_is_limited_to_the_exact_ci_install(self):
         path = ".github/workflows/ci.yml"

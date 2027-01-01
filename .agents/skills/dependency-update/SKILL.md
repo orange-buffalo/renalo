@@ -57,8 +57,10 @@ manual checks. Never restart automation to recover a missing result.
 Check Playwright and Micronaut releases. Across all languages, browsers
 and OS packages installed by Playwright and native image defaults selected
 by Micronaut inherit their tool's cooldown. Skip separate checks and audits
-for those downloads. Independent installs and explicit image pins remain
-in scope. Track Testcontainers helpers and Compose forwarders with the other
+for those downloads. Rely on OS maintainers for packages installed from
+distribution repositories. Skip separate version checks and audits for
+those packages. Check third-party sources, standalone downloads, language
+packages and explicit image pins. Track Testcontainers helpers and Compose forwarders with the other
 images. Refresh the list when their inputs change, as described in `SETUP.md`.
 Use `helperOverrides` for `testcontainers.properties` (`name:tag` only).
 Keep `name:tag@sha256:…` in the tracking list. Confirm the resolved image
@@ -219,7 +221,7 @@ when present. Always surface `notice`, even on success or no updates.
 List `extensionsNeeded` with paths, lines and reasons, `unknownSources` IDs,
 `runnerLabels` for lifecycle review and other coverage gaps. `acceptedSources`
 records specific exceptions, not independent verification: the standard
-unpinned SDKMAN CI installer, Playwright-managed installs, Micronaut image
+unpinned SDKMAN CI installer, OS distribution packages, Playwright-managed installs, Micronaut image
 defaults and explicitly configured local Compose outputs. Check tool pins
 and the local image producer. Report `agentUpdates` even on `verified`:
 these images passed eligibility but need a code change outside the runner.

@@ -57,7 +57,8 @@ def request(url, head=False):
     req = urllib.request.Request(url, method="HEAD" if head else "GET",
                                  headers={"User-Agent": "dependency-update/1"})
     require(req.host in {"registry.npmjs.org", "plugins.gradle.org", "repo.maven.apache.org",
-                         "services.gradle.org", "hub.docker.com", "api.sdkman.io"}, "unsupported registry")
+                         "services.gradle.org", "hub.docker.com", "api.sdkman.io",
+                         "changelogs.ubuntu.com"}, "unsupported registry")
     for attempt in range(3):
         try:
             with HTTP.open(req, timeout=25) as response:

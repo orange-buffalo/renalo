@@ -31,9 +31,23 @@ MANIFESTS = {
     "container": "Dockerfile* *.Dockerfile *.dockerfile Containerfile* *compose*.yml *compose*.yaml",
     "unrecognized lockfile": "*.lock *.lockfile *.lock.json *-lock.*",
 }
+DISTRO = r"(?:apt(?:-get)?|dnf|microdnf|yum|apk)"
+OS_SOURCE = re.compile(
+    r"\b(?:add-apt-repository|apt-add-repository|apt-key|yum-config-manager|dnf config-manager)\b"
+    r"|/etc/(?:apt/sources\.list|apk/repositories|yum\.repos\.d)"
+    r"|--(?:repository|repofrompath|enablerepo|repositories-file)\b|Dir::Etc::source", re.I)
 INSTALL = re.compile(r"\b(?:curl|wget|bunx|npx|gh release download|docker (?:pull|run)|"
-                      r"(?:apt(?:-get)?|dnf|yum|pip3?|uv pip|npm|pnpm|yarn|bun|go|cargo) "
-                      r"(?:install|add|i|get)|apk add)\b")
+                     r"(?:dpkg|rpm)\s+(?:[^;&|]*?\s+)?(?:--install|--unpack|--upgrade|--freshen|-[vh]*[iUF][vh]*)|"
+                     rf"{DISTRO}\s+(?:[^;&|]*?\s+)?(?:install|add)|"
+                     r"(?:pip3?|uv pip|npm|pnpm|yarn|bun|go|cargo)\s+(?:install|add|i|get))\b")
+FROZEN_BUN = re.compile(
+    r"(?:env\s+(?:-i\s+)?)?(?:(?:CI|NODE_ENV)=[\w.-]+\s+)*"
+    r"bun\s+install\s+(?:--production\s+--frozen-lockfile|--frozen-lockfile(?:\s+--production)?)")
+LOCAL_PROBE = re.compile(
+    r"(?i:HEALTHCHECK)\s+(?:--[\w-]+=[\w.]+\s+)*(?i:CMD)\s+"
+    r"curl\s+(?:(?:-[fsS]+|--fail|--silent|--show-error|--max-time\s+\d+)\s+)*"
+    r"""(['"]?)https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::(?:\d+|\$PORT|\$\{PORT\}))?"""
+    r"(?:/[\w./-]*)?\1(?:\s*\|\|\s*exit\s+1)?")
 RUNNER = re.compile(r"ubuntu-\d{2}\.\d{2}(?:-arm)?|windows-\d{4}(?:-arm|-vs\d{4})?"
                     r"|macos-\d{2}(?:-intel|-large|-xlarge)?")
 GENERIC_IMAGE = re.compile(
@@ -80,6 +94,39 @@ def task_files(lines, number, line):
     # Gradle task inputs are not file-based dependency declarations.
     return (number > 1 and lines[number - 2].strip() == "inputs"
             and re.fullmatch(r'\.files\((?:[^()]|fileTree\("[\w./-]+"\))*\)', line))
+
+
+def distro_install(command):
+    flag = r"(?:-[qy]+|--yes|--assumeyes|--no-install-recommends|--no-cache|--update)"
+    match = re.fullmatch(r"(?:sudo\s+)?(?:DEBIAN_FRONTEND=noninteractive\s+)?"
+                         rf"({DISTRO})\s+(?:{flag}\s+)*(install|add)\s+(.+)", command)
+    if not match or match[2] != ("add" if match[1] == "apk" else "install"):
+        return False
+    packages = [word for word in match[3].split() if not re.fullmatch(flag, word)]
+    return bool(packages) and all(
+        re.fullmatch(r"[a-zA-Z0-9][\w.+-]*(?::[\w-]+)?(?:=[\w.+:~-]+)?", word)
+        and not word.lower().endswith((".deb", ".rpm", ".apk")) for word in packages)
+
+
+def install_hint(command, previous):
+    if OS_SOURCE.search(command):
+        return "external install or download"
+    if LOCAL_PROBE.fullmatch(command):
+        return None
+    # Only recognize a clean environment array immediately before its use.
+    wrapper = re.fullmatch(r'(\w+)=\(env -i "PATH=\$PATH" "HOME=\$HOME"\)', previous)
+    if wrapper:
+        command = command.removeprefix('"${' + wrapper[1] + '[@]}" ')
+    command = re.sub(r"^(?:(?i:RUN)|(?:-\s+)?run:)\s+", "", command)
+    hint = None
+    for part in re.split(r"&&|;", command):
+        part = part.strip()
+        if not INSTALL.search(part) or FROZEN_BUN.fullmatch(part):
+            continue
+        if not distro_install(part):
+            return "external install or download"
+        hint = "OS distribution packages"
+    return hint
 
 
 def inspect(root, files, policy, report):
@@ -144,6 +191,7 @@ def inspect(root, files, policy, report):
         helper_lines = indirect.inspect(root, path, lines, policy, report)
         if name.endswith(".user.js"):
             continue
+        continued = 0
         for number, raw in enumerate(lines, 1):
             line = raw.strip()
             if not line or line.startswith(("#", "//")):
@@ -223,13 +271,23 @@ def inspect(root, files, policy, report):
                     gap("unmanaged image")
                 if stage and stage[2]:
                     stages.add(stage[2])
-            if (workflow or kind in ("container", "automation", "Gradle") or file.suffix in (".sh", ".bash")
-                    or name in ("Makefile", "package.json")) and INSTALL.search(line):
+            if number <= continued or not (workflow or kind in ("container", "automation", "Gradle")
+                    or file.suffix in (".sh", ".bash") or name in ("Makefile", "package.json")):
+                continue
+            if kind == "container" and line.endswith("\\"):
+                continued = number
+                while continued < len(lines) and lines[continued - 1].endswith("\\"):
+                    continued += 1
+                line = " ".join(s.strip().removesuffix("\\") for s in lines[number - 1:continued])
+            if INSTALL.search(line) or OS_SOURCE.search(line):
                 if workflow and line == "curl -fsSL 'https://get.sdkman.io?ci=true' | bash":
                     accepted("Unpinned SDKMAN CI installer")
-                elif not (re.fullmatch(r"(?:RUN |run: )?bun install --frozen-lockfile", line)
-                          or (workflow and line.startswith(("gh release download 'jdk-", "gh release download 'bun-v")))):
-                    gap("external install or download")
+                elif not (workflow and line.startswith(("gh release download 'jdk-", "gh release download 'bun-v"))):
+                    hint = install_hint(line, lines[number - 2].strip() if number > 1 else "")
+                    if hint == "external install or download":
+                        gap(hint)
+                    elif hint:
+                        accepted(hint)
     if helpers:
         digest = hashlib.sha256(json.dumps(selectors).encode()).hexdigest()
         if helpers.get("selectors") != digest:

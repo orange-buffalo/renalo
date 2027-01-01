@@ -1,4 +1,4 @@
-"""Single-root Bun v1 text locks backed exclusively by public npm."""
+"""Single-root Bun v1 and v2 text locks backed exclusively by public npm."""
 import json
 import math
 import re
@@ -10,7 +10,8 @@ from registry import npm_evidence, parallel, require, timestamp
 def lock(folder):
     text = (folder / "bun.lock").read_text()
     data = json.loads(re.sub(r",(\s*[\]}])", r"\1", text))
-    require(data["lockfileVersion"] == 1 and list(data["workspaces"]) == [""],
+    version = data["lockfileVersion"]
+    require(type(version) is int and version in (1, 2) and list(data["workspaces"]) == [""],
             "unsupported Bun lock format or workspace")
     packages = {}
     for key, row in data["packages"].items():
