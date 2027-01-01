@@ -1,5 +1,5 @@
 """Offline behavioral checks. All Git writes go to disposable repositories."""
-from contextlib import chdir, redirect_stderr
+from contextlib import chdir, redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -15,6 +15,7 @@ import gh_client
 import github
 import gradle
 import investigate
+import jdk
 import pins
 import progress
 import registry
@@ -23,6 +24,70 @@ import update
 
 
 class Gates(unittest.TestCase):
+    def test_gradle_dsl_pins_and_repeated_test_coordinates_round_trip(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = dict(files=["settings.gradle.kts", "build.gradle.kts"])
+        (root / "settings.gradle.kts").write_text('id("example.plugin") version ("1.0")\n')
+        props = root / "gradle.properties"
+        props.write_text("micronautVersion=4.1.0\nother=4.1.0\n")
+        build = root / "build.gradle.kts"
+        text = '''kotlin("plugin.allopen") version "2.0.1"
+val micronautVersion: String by project
+micronaut {
+    version.set(micronautVersion)
+}
+testImplementation("org.example:common:1.0")
+testImplementation("org.example:extra:1.1")
+e2eTestImplementation("org.example:common:1.0")
+ktlint {
+    version.set("1.3.0")
+}
+'''
+        build.write_text(text)
+        items = list(gradle.scan(root, config))
+        self.assertEqual(len(items), 6)
+        self.assertEqual({i["name"] for i in items}, {
+            "example.plugin:example.plugin.gradle.plugin",
+            "org.jetbrains.kotlin.plugin.allopen:org.jetbrains.kotlin.plugin.allopen.gradle.plugin",
+            "io.micronaut.platform:micronaut-platform", "com.pinterest.ktlint:ktlint-cli",
+            "org.example:common", "org.example:extra"})
+        files = gradle.edit_pins(root, [dict(i, latest="10.20.30") for i in items])
+        self.assertEqual(set(config["files"] + ["gradle.properties"]), files)
+        self.assertEqual([i["current"] for i in gradle.scan(root, config)], ["10.20.30"] * 6)
+        self.assertEqual(build.read_text().count("common:10.20.30"), 2)
+        self.assertIn("other=4.1.0", props.read_text())
+        for bad in [text.replace("common:1.0", "common:1.1", 1),
+                    text.replace('"2.0.1"', 'project.kotlinVersion'),
+                    text.replace('"1.3.0"', 'project.lintVersion'),
+                    text.replace('"1.3.0"', '"1.4.0-rc.1"'),
+                    text.replace("version.set(micronautVersion)", "version.set(other)")]:
+            build.write_text(bad)
+            with self.assertRaises(ValueError):
+                list(gradle.scan(root, config))
+        build.write_text(text)
+        props.write_text("micronautVersion=4.1.0\nmicronautVersion = 4.2.0\n")
+        with self.assertRaises(ValueError):
+            list(gradle.scan(root, config))
+
+    def test_docker_large_registry_uses_exact_hub_digest_and_date(self):
+        tags = ["1.0-" + str(n) for n in range(1200)] + ["9.9", "12.1", "13", "13.1-rc", "14.0-alpine"]
+        tag = dict(name="12.1", digest="sha256:" + "f" * 64, tag_last_pushed=registry.utc(30))
+        item = dict(kind="image", id="image:postgres", name="postgres", suffix="", current="9.9")
+        with patch.object(pins.http.client, "HTTPSConnection") as connect, \
+                patch.object(pins, "request", return_value=json.dumps(tag)) as request:
+            response = connect.return_value.getresponse.return_value
+            response.status = 200
+            response.getheader.return_value = None
+            response.read.side_effect = [b'{"token":"temporary"}', json.dumps(dict(name="library/postgres", tags=tags))]
+            result = registry.decide(item.copy(), 29, {})
+            self.assertEqual((result["latest"], result["identity"], result["status"]), ("12.1", tag["digest"], "cooling"))
+            request.assert_called_once_with(pins.HUB + "/library/postgres/tags/12.1")
+            self.assertNotIn("temporary", json.dumps(result))
+            response.getheader.side_effect = [None, '<next>; rel="next"']
+            response.read.side_effect = [b'{"token":"temporary"}']
+            self.assertEqual(registry.decide(item.copy(), 31, {})["status"], "unknown")
+            self.assertEqual(request.call_count, 1)
+
     def test_sdkman_cools_exact_temurin_asset_and_round_trips_candidate(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         rc = root / ".sdkmanrc"
@@ -62,13 +127,30 @@ class Gates(unittest.TestCase):
         (root / ".sdkmanrc").write_text("java=25.0.4-tem\n")
         home = root / "java/25.0.4-tem"
         (home / "bin").mkdir(parents=True)
-        (home / "bin/java").touch()
-        with patch.dict(os.environ, SDKMAN_CANDIDATES_DIR=str(root)):
+        for tool in ("java", "javac"):
+            (home / "bin" / tool).touch(mode=0o755)
+        init = root / "bin/sdkman-init.sh"
+        init.parent.mkdir()
+        init.write_text('''sdk() {
+    [[ "$*" == "install java 25.0.5.1+2-tem" && ! -e .sdkmanrc && -z "$GH_TOKEN" ]] || return 1
+    read answer
+    [[ "$answer" == n ]] || return 1
+    local bin="$SDKMAN_CANDIDATES_DIR/java/$3/bin"
+    mkdir -p "$bin"
+    touch "$bin/java" "$bin/javac"
+    chmod +x "$bin/java" "$bin/javac"
+}
+''')
+        with patch.dict(os.environ, SDKMAN_DIR=str(root), SDKMAN_CANDIDATES_DIR=str(root), GH_TOKEN="secret"):
             run = update.builder(root, root, root)
             run(["sh", "-c", 'echo "$JAVA_HOME ${PATH%%:*}"'], root, {})
             self.assertEqual(f"{home} {home}/bin\n", (root / "build.log").read_text())
             (root / ".sdkmanrc").write_text("java=25.0.5.1+2-tem\n")
-            with self.assertRaisesRegex(ValueError, "install SDKMAN"):
+            run(["sh", "-c", 'echo "$JAVA_HOME"'], root, {})
+            self.assertEqual(str(root / "java/25.0.5.1+2-tem"), (root / "build.log").read_text().splitlines()[-1])
+            init.write_text("sdk() { return 0; }\n")
+            (root / ".sdkmanrc").write_text("java=25.0.6-tem\n")
+            with self.assertRaises(jdk.ProvisioningError):
                 run(["true"], root, {})
 
     def test_gh_required_before_any_lookup(self):
@@ -124,15 +206,85 @@ class Gates(unittest.TestCase):
         line = updated
         self.assertEqual("unknown", lookup(600, "c")["status"])
 
+    def test_first_party_release_skips_both_clocks_only_after_verification(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        path = root / "ci.yml"
+        repo = "owner/tools"
+        config = {"actions": [repo], "workflows": [path.name], "firstPartyActions": {repo: 15}}
+        path.write_text(f"      - uses: {repo}/setup@{'a' * 40} # v1.0.0\n")
+        rows = [dict(tag_name="v1.1.0", published_at=registry.utc(199), draft=False,
+                     prerelease=False, immutable=False, html_url="https://example.org")]
+
+        def lookup(owner=15, name=repo, fork=False, sha="b"):
+            item, = pins.scan(root, config)
+            tag = {"object": dict(type="commit", sha=sha * 40)}
+            metadata = dict(full_name=name, owner=dict(id=owner), fork=fork)
+            with patch.object(pins, "api", side_effect=map(json.dumps, [rows, tag, metadata])), \
+                    patch.object(registry.time, "time", return_value=200):
+                return registry.decide(item, 100, {"delivery": config}, {})
+
+        for row in (lookup(owner=16), lookup(name="other/tools"), lookup(fork=True)):
+            self.assertEqual("unknown", row["status"])
+        ready = lookup()
+        self.assertEqual("ready", ready["status"])
+        external = dict(config, firstPartyActions={})
+        with self.assertRaisesRegex(ValueError, "unverified"):
+            pins.apply(root, [ready], external, 100)
+        pins.apply(root, [ready], config, 100)
+        self.assertEqual("current", lookup()["status"])
+        self.assertEqual("unknown", lookup(sha="c")["status"])
+        path.write_text(f"      - uses: {repo}/setup@{'a' * 40} # v1.0.0\n")
+        config.pop("firstPartyActions")
+        self.assertEqual("cooling", lookup()["status"])
+
+    def test_shared_setup_keeps_tool_pins_and_updates_only_the_verified_pair(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / ".sdkmanrc").write_text("java=25.0.5+8-tem\n")
+        path = root / "ci.yml"
+        config = {"actions": [pins.CI_ACTIONS], "workflows": [path.name], "sdkman": True,
+                  "firstPartyActions": {pins.CI_ACTIONS: 15}}
+        java = f"      - uses: {pins.SHARED_JAVA}@{'a' * 40} # v1.0.0\n"
+        bun = (f"      - uses: {pins.SHARED_BUN}@{'a' * 40} # v1.0.0\n"
+               '        with:\n          bun-version: "1.5.0"\n'
+               f'          bun-sha256: "{"b" * 64}"\n')
+
+        def scan(text, **override):
+            path.write_text(text)
+            return {i["id"]: i for i in pins.scan(root, dict(config, **override))}
+
+        self.assertEqual({"tool:java", "action:" + pins.SHARED_JAVA}, scan(java).keys())
+        self.assertEqual({"tool:bun", "action:" + pins.SHARED_BUN}, scan(bun, sdkman=False).keys())
+        for text in (java + bun, bun.replace("- uses:", "- name: Setup Bun\n        uses:") + java):
+            rows = scan(text)
+            self.assertEqual("25.0.5+8-tem", rows["tool:java"]["current"])
+            item = rows["tool:bun"]
+            release = dict(latest="1.6.0", identity="sha256:" + "c" * 64, published=registry.utc(199))
+            with patch.object(pins, "discover", return_value=release):
+                self.assertEqual("cooling", registry.decide(item, 100, {"delivery": config})["status"])
+                self.assertEqual("ready", registry.decide(item, 200, {"delivery": config})["status"])
+            with self.assertRaisesRegex(ValueError, "stale"):
+                pins.change(text.replace("b" * 64, "d" * 64), item)
+            pins.apply(root, [item], config, 200)
+            self.assertEqual(text.replace("b" * 64, "c" * 64).replace("1.5.0", "1.6.0"), path.read_text())
+        for text in (bun + bun, bun.split("          bun-sha256")[0], bun.replace("b" * 64, "x"),
+                     bun.replace("        with:", "      - run: other\n        with:"),
+                     bun + '          bun-version: "1.2.3"\n', java + bun.replace("v1.0.0", "v1.0.1"),
+                     java + bun.replace("a" * 40, "d" * 40)):
+            with self.assertRaises(ValueError):
+                scan(text)
+        with self.assertRaisesRegex(ValueError, "sdkman"):
+            scan(java, sdkman=False)
+
     def test_new_digest_on_same_version_must_cool(self):
         old, new = "sha256:" + "1" * 64, "sha256:" + "2" * 64
         text = '// PostgreSQL 18.7-bookworm;\n"postgres@' + old + '"'
         item = pins.image("test.java", text, dict(name="postgres", suffix="-bookworm", digestOnly=True))
-        rows = [{"results": [{"name": "18.6-bookworm"}], "next": "page2"},
-                {"results": [{"name": "18.7-bookworm"}, {"name": "19rc1-bookworm"}], "next": None},
-                {"name": "18.7-bookworm", "digest": new, "tag_last_pushed": registry.utc(60)}]
+        rows = [{"token": "temporary"}, {"name": "library/postgres",
+                "tags": ["18.6-bookworm", "18.7-bookworm", "19rc1-bookworm", "19.1-alpine"]}]
+        tag = {"name": "18.7-bookworm", "digest": new, "tag_last_pushed": registry.utc(60)}
         for cutoff, expected in [(59, "cooling"), (60, "ready")]:
-            with patch.object(pins, "request", side_effect=map(json.dumps, rows)):
+            with patch.object(pins, "registry_json", side_effect=rows), \
+                    patch.object(pins, "request", return_value=json.dumps(tag)):
                 self.assertEqual(expected, registry.decide(item, cutoff, {})["status"])
         self.assertEqual(text.replace(old, new), pins.change(text, item))
 
@@ -392,7 +544,358 @@ class Workflow(unittest.TestCase):
         self.assertEqual(result["status"], "inventory")
         self.assertEqual(self.inventory("scan")["status"], "blocked")
 
-    def test_playwright_acceptance_requires_pin_and_matching_install(self):
+    def test_adopt_workflow_and_shared_image_before_configuring_a_build_gate(self):
+        workflow = ".github/workflows/check.yml"
+        paths = [workflow, "compose.yml"]
+        Path(workflow).parent.mkdir(parents=True)
+        Path(workflow).write_text("- uses: actions/checkout@v7\nimage: postgres:17\n")
+        Path("compose.yml").write_text("image: postgres:17\n")
+        Path(update.POLICY).unlink()
+        gaps = self.inventory()
+        self.assertEqual(["complete-coverage"], gaps["followUps"])
+        self.assertEqual(gaps["notice"], self.status()["notice"])
+        self.assertTrue({"missing dependency policy", "GitHub Actions", "unmanaged image",
+                         "unconfigured or unsupported action"} <= {g["source"] for g in gaps["extensionsNeeded"]})
+        image = "image: postgres:17.1@sha256:" + "b" * 64 + "\n"
+        Path(workflow).write_text("- uses: actions/checkout@v7.0.0\n" + image)
+        Path("compose.yml").write_text(image)
+        delivery = dict(workflows=[workflow], actions=["actions/checkout"],
+                        images=[dict(name="postgres", path=path, reviewMajor=True) for path in paths])
+        policy = dict(base="main", gate=dict(type="inventory-only"), delivery=delivery)
+        update.save(Path(update.POLICY), policy)
+        self.assertNotIn("followUps", self.inventory())
+        with patch.object(gh_client, "authenticate"), patch.object(pins, "discover", side_effect=[
+                dict(latest="7.0.1", identity="a" * 40, published=registry.utc(1)),
+                dict(latest="17.2", identity="sha256:" + "c" * 64, published=registry.utc(1))]):
+            self.assertEqual("scanned", update.workflow("scan", policy, self.folder.parent, self.folder, self.report))
+        self.assertEqual({"ready": 2}, self.report["counts"])
+        for mode in ("verify", "run"):
+            result = self.inventory(mode)
+            self.assertEqual("blocked", result["status"])
+            self.assertIn("build gate", result["diagnostic"])
+            self.assertNotIn("followUps", result)
+        items = json.loads((self.folder / "plan.json").read_text())
+        self.assertEqual(set(paths), pins.apply(Path.cwd(), items, delivery, 10))
+        for path in paths:
+            self.assertIn("postgres:17.2@sha256:" + "c" * 64, Path(path).read_text())
+        Path("compose.yml").write_text(image)
+        with self.assertRaisesRegex(ValueError, "inconsistent image"):
+            list(pins.scan(Path.cwd(), delivery))
+
+    def test_same_project_userscript_requires_exact_commit_and_matching_blob(self):
+        Path("engine.js").write_text("let version = 1;\n")
+        update.git("add", "engine.js")
+        update.git("commit", "-qm", "script")
+        sha = update.git("rev-parse", "HEAD")
+        self.policy["gate"]["repo"] = "example/scripts"
+        update.save(Path(update.POLICY), self.policy)
+        url = f"https://raw.githubusercontent.com/example/scripts/{sha}/engine.js"
+        wrapper = Path("wrapper.user.js")
+        wrapper.write_text(f"// ==UserScript==\n// @require  {url}\n// ==/UserScript==\n// @require ignored\n")
+        result = self.inventory()
+        self.assertEqual([s["line"] for s in result["checkedSources"]], [2])
+        self.assertNotIn("followUps", result)
+        for bad in (url.replace(sha, "main"), url.replace("example/", "other/"), "https://example.org/secret"):
+            wrapper.write_text(f"// ==UserScript==\n// @require {bad}\n")
+            result = self.inventory()
+            self.assertNotIn(bad, json.dumps(result))
+            self.assertEqual(result["followUps"], ["complete-coverage"])
+        wrapper.write_text(f"// ==UserScript==\n// @require {url}\n")
+        Path("engine.js").write_text("let version = 2;\n")
+        self.assertEqual(self.inventory()["extensionsNeeded"][0]["line"], 2)
+
+    def test_jdbc_checks_installed_tag_even_when_latest_is_newer(self):
+        digest = "sha256:" + "a" * 64
+        Path("compose.yml").write_text("image: postgres:17.2@" + digest + "\n")
+        selector = Path("test.yml")
+        selector.write_text("url: jdbc:tc:postgresql:17.2:///test\n")
+        self.policy.update(delivery=dict(images=[dict(name="postgres", path="compose.yml")],
+                                         postgresJdbc=["test.yml"]), groups=[])
+        update.save(Path(update.POLICY), self.policy)
+        self.assertEqual(self.inventory()["checkedSources"][0]["tag"], "17.2")
+        for value, status in ((digest, "audit"), ("sha256:" + "c" * 64, "audit"), (None, "unknown")):
+            report = {}
+            with patch.object(pins, "docker", return_value=dict(latest="17.3", published=registry.utc(1))), \
+                    patch.object(pins, "hub_tag", return_value=dict(identity=value, published=registry.utc(1)),
+                                 side_effect=None if value else ValueError("private")) as lookup:
+                items = update.plan(self.root, self.policy, 10, self.folder / "history.json", report)
+            lookup.assert_called_once_with("library/postgres", "17.2")
+            self.assertEqual(items[0]["status"], status)
+            self.assertEqual("unknownSources" in report, not value)
+            self.assertNotIn("private", json.dumps(report))
+            if value:
+                self.assertIn("together" if value == digest else "digest", items[0]["reason"])
+        selector.write_text("url: jdbc:tc:postgresql:16.1:///test\n")
+        self.assertEqual(self.inventory()["followUps"], ["complete-coverage"])
+        selector.write_text("url: jdbc:tc:postgresql:17.2:///db?TC_INITSCRIPT=private.sql\n")
+        self.assertNotIn("private.sql", json.dumps(self.inventory()))
+
+    def test_module_only_helper_coverage_and_drift(self):
+        build = "build.gradle.kts"
+        modules = ('testImplementation("org.testcontainers:testcontainers-mysql:2.0.1")\n'
+                   'testImplementation("org.testcontainers:testcontainers-junit-jupiter:2.0.1")\n')
+        policy = dict(gradle=dict(files=[build]))
+
+        def inspect(text=modules):
+            Path(build).write_text(text)
+            report = {}
+            sources.inspect(self.root, [build], policy, report)
+            return report
+
+        gap, = inspect()["extensionsNeeded"]
+        self.assertEqual((gap["source"], gap["line"]), ("testcontainers-helpers", 1))
+        refs = [ref + "@sha256:" + "a" * 64 for ref in
+                ("testcontainers/ryuk:0.14.0", "alpine:3.17")]
+        helpers = dict(version="2.0.1", images=refs)
+        policy["delivery"] = dict(testcontainers=helpers)
+        helpers["selectors"] = inspect()["selectorReview"][0]["fingerprint"]
+        current = inspect()
+        self.assertNotIn("extensionsNeeded", current)
+        self.assertNotIn("selectorReview", current)
+        self.assertEqual([s["line"] for s in current["checkedSources"]], [1, 2])
+        self.assertIn("selectorReview", inspect(modules.replace("mysql", "postgresql")))
+
+        drifted = inspect(modules.replace("junit-jupiter:2.0.1", "junit-jupiter:2.0.10"))
+        gap, = drifted["extensionsNeeded"]
+        self.assertEqual((gap["source"], gap["line"]), ("testcontainers-helpers", 2))
+        self.assertEqual([s["line"] for s in drifted["checkedSources"]], [1])
+        self.assertIn("selectorReview", drifted)
+
+        controls = ('testImplementation(platform("org.testcontainers:testcontainers-bom:2.0.1"))\n'
+                    'testImplementation("org.testcontainers:testcontainers-bom:2.0.1")\n'
+                    'testImplementation("org.testcontainers:testcontainers-platform:2.0.1")\n'
+                    'testImplementation("org.example:testcontainers-mysql:2.0.1")\n'
+                    'testImplementation("org.testcontainers:other:2.0.1")\n')
+        result = inspect(controls)
+        self.assertNotIn("checkedSources", result)
+        self.assertNotIn("testcontainers-helpers", [g["source"] for g in result.get("extensionsNeeded", [])])
+
+    def test_compose_forwarder_requires_testcontainers_type(self):
+        package = "org.testcontainers.containers."
+        socat = "alpine/socat:1.7.4.3-r0@sha256:" + "a" * 64
+        for path, prefix, expected in (
+                ("Test.java", f"new {package}ComposeContainer", True),
+                ("Test.kt", f"val stack = {package}ComposeContainer", True),
+                ("Test.java", f"import {package}*;\nnew ComposeContainer", True),
+                ("Test.kt", f"import {package}ComposeContainer\nComposeContainer", True),
+                ("Test.kt", f"import {package}ComposeContainer as Stack\nStack", True),
+                ("Test.java", "import example.ComposeContainer;\nnew ComposeContainer", False),
+                ("Test.java", f"import {package}*;\nimport example.ComposeContainer;\nnew ComposeContainer", False),
+                ("Test.kt", f"import {package}*\nOtherContainer", False),
+                ("Test.kt", f"/* {package}ComposeContainer(file) */\nOtherContainer", False)):
+            with self.subTest(prefix=prefix):
+                Path(path).write_text(prefix + '(file).withExposedService("db", 5432)\n'
+                                      '    .withExposedService\n    ("api", 8080)\n')
+                for images in ([], [socat]):
+                    report = {}
+                    policy = dict(delivery=dict(testcontainers=dict(version="2.0.1", images=images)))
+                    sources.inspect(self.root, [path], policy, report)
+                    gaps = [g["line"] for g in report.get("extensionsNeeded", []) if g["source"] == "compose-forwarder"]
+                    checked = [s["line"] for s in report.get("checkedSources", [])
+                               if s["source"] == "Compose forwarder in helper list"]
+                    line = prefix.count("\n") + 1
+                    self.assertEqual(gaps, [line] if expected and not images else [])
+                    self.assertEqual(checked, [line, line + 1] if expected and images else [])
+
+    def test_helper_and_builder_inventory_exempts_only_generated_defaults(self):
+        build = "build.gradle.kts"
+        text = ('id("io.micronaut.docker") version "5.0.0"\n'
+                'testImplementation("org.testcontainers:testcontainers:2.0.0")\n'
+                'tasks.dockerfileNative {\n'
+                '  doFirst { println("}") } // }\n'
+                '  /* } */\n  /* multi-line\n     } */\n'
+                '  graalImage.set("ghcr.io/graalvm/native-image-community@sha256:' + "a" * 64 + '")\n}\n')
+        Path(build).write_text(text)
+        Path("Test.kt").write_text("import org.testcontainers.containers.ComposeContainer\n"
+                                  'container.withExposedService("db", 5432)\n')
+        policy = dict(gradle=dict(files=[build]))
+
+        def inspect():
+            report = {}
+            sources.inspect(self.root, [build, "Test.kt"], policy, report)
+            return report
+
+        gaps = inspect()["extensionsNeeded"]
+        self.assertEqual({i["source"] for i in gaps}, {"testcontainers-helpers", "native-images", "compose-forwarder"})
+        refs = [s + "@sha256:" + "b" * 64 for s in
+                ["testcontainers/ryuk:0.14.0", "alpine:3.17", "alpine/socat:1.7.4.3-r0"]]
+        policy["delivery"] = dict(testcontainers=dict(version="2.0.0", images=refs),
+                                  images=[dict(name=pins.GRAAL, path=build, tag="25i6-25.0.5.1-ol9")])
+        selectors = inspect()["selectorReview"][0]
+        policy["delivery"]["testcontainers"]["selectors"] = selectors["fingerprint"]
+        source = Path("Test.kt")
+        original = source.read_text()
+        for addition, changed in (('println(tableContainer)', False), ('if (enabled) GenericContainer("helper:1")', True),
+                                  ('compose.withLocalCompose(true)', True)):
+            source.write_text(original + addition + "\n")
+            self.assertEqual(bool(inspect().get("selectorReview")), changed)
+        source.write_text('GenericContainer(\n"helper:1"\n)\n')
+        before = inspect()["selectorReview"][0]["fingerprint"]
+        source.write_text('GenericContainer(\n"helper:2"\n)\n')
+        self.assertNotEqual(inspect()["selectorReview"][0]["fingerprint"], before)
+        config = policy["delivery"]["testcontainers"]
+        for call in ('GenericContainer("helper:1")', 'new GenericContainer<>(\n"helper:2"\n)'):
+            source.write_text(call + "\n")
+            config["selectors"] = inspect()["selectorReview"][0]["fingerprint"]
+            accepted = inspect()
+            self.assertNotIn("selectorReview", accepted)
+            self.assertEqual([g["source"] for g in accepted["extensionsNeeded"]], ["unmanaged image"])
+        source.write_text('// GenericContainer("ignored:1")\n/*\nGenericContainer("ignored:2")\n*/\n'
+                          'GenericContainer("helper:1.2.3@sha256:' + "c" * 64 + '")')
+        policy["delivery"]["images"].append(dict(name="helper", path="Test.kt"))
+        self.assertNotIn("extensionsNeeded", inspect())
+        source.write_text(source.read_text() + '\nGenericContainer("helper:1.2.3-slim@sha256:' + "d" * 64 + '")')
+        self.assertEqual(inspect()["extensionsNeeded"], [dict(path="Test.kt", line=6, source="unmanaged image")])
+        policy["delivery"]["images"].pop()
+        config["selectors"] = selectors["fingerprint"]
+        source.write_text(original)
+        items = list(pins.scan(self.root, policy["delivery"]))
+        self.assertEqual(len(items), 4)
+        self.assertEqual(items[0]["pinned"], "sha256:" + "a" * 64)
+        self.assertEqual(len(inspect()["checkedSources"]), 2)
+        self.assertNotIn("manualSources", inspect())
+        self.assertNotIn("extensionsNeeded", inspect())
+        self.assertNotIn("selectorReview", inspect())
+        for before, after, expected in (
+                ("2.0.0", "2.1.0", {"testcontainers-helpers"}),
+                ("5.0.0", "5.1.0", set()),
+                ("  graalImage", '  from("example:2")\n  graalImage', {"native-images"})):
+            with self.subTest(change=before):
+                Path(build).write_text(text.replace(before, after))
+                self.assertEqual({i["source"] for i in inspect().get("extensionsNeeded", [])}, expected)
+        Path(build).write_text(text)
+        refs.pop()
+        self.assertEqual(inspect()["extensionsNeeded"][0]["source"], "compose-forwarder")
+        refs.append("testcontainers/sshd:1.3.0@sha256:" + "b" * 64)
+        sshd = list(pins.scan(self.root, policy["delivery"]))[-1]
+        with patch.object(pins, "registry_json", side_effect=[
+                dict(token="test"), dict(name="testcontainers/sshd", tags=["latest", "1.4.0", "1.5.0-rc1"])]), \
+                patch.object(pins, "hub_tag", return_value=dict(identity=sshd["pinned"], published=registry.utc(1))):
+            self.assertEqual(registry.decide(sshd, 10, policy)["status"], "ready")
+        self.assertEqual((sshd["id"], sshd["latest"], sshd["agentEdit"]), ("image:testcontainers/sshd", "1.4.0", True))
+        refs.append("private.example/org/another:1.2.3@sha256:" + "b" * 64)
+        with self.assertRaises(ValueError):
+            list(pins.scan(self.root, policy["delivery"]))
+
+    def test_helper_update_from_eligibility_to_reviewed_runtime_selectors(self):
+        old = "sha256:" + "a" * 64
+        new = "sha256:" + "b" * 64
+        helpers = dict(version="2.0.5", images=["alpine:3.17@" + old, "alpine/socat:1.7.4.3-r0@" + old])
+        policy = dict(base="main", gate=self.policy["gate"], delivery=dict(testcontainers=helpers))
+        update.save(Path(update.POLICY), policy)
+        helpers["selectors"] = self.inventory()["selectorReview"][0]["fingerprint"]
+        latest = {"library/alpine": "3.25.1", "alpine/socat": "1.8.1.3"}
+
+        def check(mode, expected):
+            report = {}
+            with patch.object(pins, "hub_latest", side_effect=lambda repo, *_: latest[repo]), \
+                    patch.object(pins, "hub_tag", side_effect=lambda repo, tag: dict(
+                        identity=new if tag == latest[repo] else old, published=registry.utc(1))):
+                self.assertEqual(update.workflow(mode, policy, self.folder.parent, self.folder, report), expected)
+            return report
+
+        eligible = check("scan", "scanned")
+        self.assertCountEqual(eligible["agentUpdates"], ["image:alpine", "image:alpine/socat"])
+        self.assertEqual(eligible["helperOverrides"], {"tinyimage.container.image": "alpine:3.25.1",
+                                                      "socat.container.image": "alpine/socat:1.8.1.3"})
+        helpers["images"] = [ref + "@" + new for ref in eligible["helperOverrides"].values()]
+        update.save(Path(update.POLICY), policy)
+        files = [Path("src", suite, "resources", "testcontainers.properties") for suite in ("test", "e2eTest")]
+        defaults = {"tinyimage.container.image": "alpine:3.17", "socat.container.image": "alpine/socat:1.7.4.3-r0"}
+
+        def resolve(path):
+            # Model two independent classpaths falling back to the library's defaults.
+            overrides = dict(line.split("=", 1) for line in path.read_text().splitlines()) if path.exists() else {}
+            return defaults | overrides
+
+        files[0].parent.mkdir(parents=True)
+        files[0].write_text("".join(f"{key}={ref}@{new}\n" for key, ref in eligible["helperOverrides"].items()))
+        invalid = self.inventory()
+        self.assertNotIn("followUps", invalid)
+        self.assertEqual([r["line"] for r in invalid["selectorReview"] if "line" in r], [1, 2])
+        files[0].write_text(files[0].read_text().replace("@" + new, ""))
+        test_only, = self.inventory()["selectorReview"]
+        self.assertEqual(resolve(files[0]), eligible["helperOverrides"])
+        self.assertEqual(resolve(files[1]), defaults)
+        files[1].parent.mkdir(parents=True)
+        files[1].write_text(files[0].read_text())
+        for path in files:
+            self.assertEqual(resolve(path), eligible["helperOverrides"])
+        review = self.inventory()
+        self.assertNotIn("followUps", review)
+        fingerprint, = review["selectorReview"]
+        self.assertNotEqual(fingerprint["fingerprint"], test_only["fingerprint"])
+        self.assertCountEqual(fingerprint["inputs"], list(map(str, files)))
+        self.assertEqual(len(review["checkedSources"]), 4)
+        update.git("add", ".")
+        update.git("commit", "-qm", "updated selectors awaiting review")
+        for mode in ("verify", "run"):
+            self.assertEqual(check(mode, "agent-updates-required")["selectorReview"], [fingerprint])
+        helpers["selectors"] = fingerprint["fingerprint"]
+        update.save(Path(update.POLICY), policy)
+        result = check("scan", "scanned")
+        self.assertEqual(result["counts"], {"current": 2})
+        for field in ("selectorReview", "extensionsNeeded", "agentUpdates"):
+            self.assertNotIn(field, result)
+        files[0].write_text("tinyimage.container.image=alpine:3.17\n")
+        self.assertTrue(any("line" in entry for entry in self.inventory()["selectorReview"]))
+        files[0].write_text("tinyimage.container.image=alpine:3.25.1\n" * 2)
+        self.assertTrue(any("duplicate" in entry["source"] for entry in self.inventory()["selectorReview"]))
+        files[0].write_text("tinyimage.container.image=other:3.17\n")
+        self.assertEqual(self.inventory()["followUps"], ["complete-coverage"])
+        files[0].write_text("image.substitutor=example.Custom\n")
+        self.assertEqual(self.inventory()["followUps"], ["complete-coverage"])
+
+    def test_helper_age_drift_and_agent_updates(self):
+        digest = "sha256:" + "a" * 64
+        tag = dict(identity=digest, published=registry.utc(1))
+        delivery = dict(testcontainers=dict(version="2.0.0", images=["alpine/socat:1.7.4.3-r0@" + digest]))
+        policy = dict(base="main", gate=dict(type="inventory-only"), delivery=delivery)
+        with patch.object(pins, "registry_json", side_effect=[
+                dict(token="test"), dict(name="alpine/socat", tags=["1.7.4.3-r9", "1.7.4.3-r10", "latest"])]):
+            self.assertEqual(pins.hub_latest("alpine/socat", "alpine/socat", ""), "1.7.4.3-r10")
+        with patch.object(pins, "hub_latest", return_value="1.8.1.3"), \
+                patch.object(pins, "hub_tag", side_effect=[tag, tag]), patch.object(gh_client, "authenticate"):
+            self.assertEqual(update.workflow("scan", policy, self.folder.parent, self.folder, self.report), "scanned")
+        self.assertEqual(self.report["agentUpdates"], ["image:alpine/socat"])
+        self.assertEqual(self.report["counts"], {"ready": 1})
+        items = json.loads((self.folder / "plan.json").read_text())
+        with self.assertRaises(ValueError):
+            pins.apply(self.root, items, delivery, 10)
+        for mode, batch in (("run", items), ("verify", items), ("run", items + self.items)):
+            with patch.object(update, "plan", return_value=batch):
+                self.assertEqual(update.workflow(mode, self.policy, self.folder.parent, self.folder, {}),
+                                 "agent-updates-required")
+        for date, status in ((1, "ready"), (11, "cooling")):
+            item, = pins.scan(self.root, delivery)
+            replacement = dict(identity="sha256:" + "d" * 64, published=registry.utc(date))
+            with patch.object(pins, "hub_latest", return_value=item["current"]), \
+                    patch.object(pins, "hub_tag", return_value=replacement):
+                self.assertEqual(registry.decide(item, 10, policy)["status"], status)
+        for latest, installed, status in ((dict(tag, published=registry.utc(11)), tag, "cooling"),
+                                           (tag, dict(tag, identity="sha256:" + "c" * 64), "audit")):
+            item, = pins.scan(self.root, delivery)
+            with patch.object(pins, "hub_latest", return_value="1.8.1.3"), \
+                    patch.object(pins, "hub_tag", side_effect=[latest, installed]):
+                self.assertEqual(registry.decide(item, 10, policy)["status"], status)
+
+    def test_graal_checks_exact_manifest_release_line_and_package_date(self):
+        digest = "sha256:" + "a" * 64
+        ref = dict(name=pins.GRAAL, kind="image", id="image:" + pins.GRAAL, current="25.0.4",
+                   pinned="sha256:" + "b" * 64, tag="25i2-25.0.4-ol9", agentEdit=True)
+        tag = "25i6-25.0.5.1-ol9"
+        tags = dict(name="graalvm/native-image-community", tags=[ref["tag"], tag, "25.0.8-muslib-ol9",
+                    "25.0.6-ol10", "26.0.0-ol9", "25.0.8-ea-ol9", tag + "-20261124"])
+        for date, status in ((None, "unknown"), (1, "ready"), (11, "cooling")):
+            response = [dict(name=digest, created_at=registry.utc(date or 1),
+                             metadata=dict(container=dict(tags=[tag])))] if date else []
+            with patch.object(pins, "registry_json", side_effect=[dict(token="test"), tags, digest]), \
+                    patch.object(gh_client, "call", return_value=json.dumps(response)):
+                item = registry.decide(ref.copy(), 10, {})
+            self.assertEqual(item["status"], status)
+            self.assertEqual(item["imageTag"], tag)
+
+    def test_playwright_install_uses_package_cooldown_only(self):
         path = "build.gradle.kts"
         build = '''testImplementation("com.microsoft.playwright:playwright:1.65.0")
     classpath = sourceSets.test.get().runtimeClasspath
@@ -410,16 +913,53 @@ class Workflow(unittest.TestCase):
         def check_gap(text):
             result = inspect(text)
             self.assertNotIn("acceptedSources", result)
-            self.assertIn("Playwright browser download", [g["source"] for g in result["extensionsNeeded"]])
+            self.assertIn("Missing Playwright package pin", [g["source"] for g in result["extensionsNeeded"]])
 
         result = inspect(build)
         self.assertNotIn("extensionsNeeded", result)
         self.assertEqual(result["acceptedSources"][0]["line"], 3)
         check_gap(build.replace(":1.65.0", ""))
-        check_gap(build.replace("chromium", "firefox"))
-        check_gap(build.replace("runtimeClasspath", "compileClasspath"))
+        self.assertNotIn("extensionsNeeded", inspect(build.replace("chromium", "firefox")))
         mixed = inspect(build + 'mainClass.set("com.microsoft.playwright.CLI")\nargs("install")\n')
-        self.assertEqual([5], [gap["line"] for gap in mixed["extensionsNeeded"]])
+        self.assertNotIn("extensionsNeeded", mixed)
+
+    def test_task_inputs_and_explicit_playwright_and_compose_exceptions(self):
+        build = "build.gradle.kts"
+        compose = "test/compose.yml"
+        Path(build).write_text('''kotlin("jvm") version "2.0.0"
+inputs
+    .files(fileTree("ui/src"))
+implementation(files("local.jar"))
+testImplementation("com.microsoft.playwright:playwright:1.65.0")
+val playwrightConfig by configurations.creating {
+    extendsFrom(configurations.testImplementation.get())
+}
+classpath = playwrightConfig
+mainClass.set("com.microsoft.playwright.CLI")
+args("install", "--with-deps", "chromium")
+''')
+        Path(compose).parent.mkdir()
+        Path(compose).write_text("  image: ${APP_IMAGE}\n  image: ${DB_IMAGE}\n  image: ${APP_IMAGE:-other}\n"
+                                 "  build: https://example.org/build.git\n")
+        policy = dict(gradle=dict(files=[build]))
+        def inspect():
+            report = {}
+            sources.inspect(Path.cwd(), [build, compose], policy, report)
+            return report
+        self.assertEqual(len(inspect()["acceptedSources"]), 1)
+        policy["delivery"] = dict(composeBuildOutputs={compose: "APP_IMAGE"})
+        result = inspect()
+        self.assertEqual([(i["path"], i["line"]) for i in result["acceptedSources"]], [(build, 10), (compose, 1)])
+        self.assertEqual({(i["path"], i["line"]) for i in result["extensionsNeeded"]},
+                         {(build, 4), (compose, 2), (compose, 3), (compose, 4)})
+        self.assertNotIn("manualSources", inspect())
+        self.assertNotIn("OS packages", json.dumps(inspect()))
+        Path(build).write_text(Path(build).read_text() + 'exec("apt-get install other")\n')
+        self.assertIn("external install or download", {i["source"] for i in inspect()["extensionsNeeded"]})
+        Path(build).write_text(Path(build).read_text().replace("1.65.0", "1.66.0"))
+        self.assertNotIn("playwright-browsers", json.dumps(inspect()))
+        Path(build).write_text(Path(build).read_text().replace("chromium", "firefox"))
+        self.assertEqual(len(inspect()["acceptedSources"]), 2)
 
     def test_sdkman_trust_is_limited_to_the_exact_ci_install(self):
         path = ".github/workflows/ci.yml"
@@ -459,6 +999,45 @@ class Workflow(unittest.TestCase):
             dict(path=path, line=5, source="floating CI runner"),
             dict(path=path, line=7, source="unrecognized CI runner selector")])
         self.assertNotIn("private_label", json.dumps(result))
+        self.assertNotIn("runnerLifecycle", result)
+
+    def test_live_scan_checks_runner_support_and_persistent_migration_consumers(self):
+        workflow = ".github/workflows/ci.yml"
+        Path(workflow).parent.mkdir(parents=True)
+        Path(workflow).write_text("runs-on: ubuntu-26.04\n")
+        compose = "docker-compose-e2e.yml"
+        Path(compose).write_text("image: postgres:17.12@sha256:" + "b" * 64 +
+                                 "\n#  - data:/var/lib/postgresql/data\n")
+        Path("deploy.md").write_text("Copy docker-compose-e2e.yml and enable the named volume.")
+        policy = dict(base="main", gate=dict(type="inventory-only"),
+                      delivery=dict(workflows=[workflow], images=[dict(name="postgres", path=compose)]))
+        catalog = b"\n## Available Images\n| Ubuntu | x64 | `ubuntu-26.04` | tools |\n"
+        latest = dict(latest="19.0", identity="sha256:" + "c" * 64, published=registry.utc(1))
+        with patch.object(gh_client, "authenticate"), patch.object(gh_client, "call", side_effect=[
+                catalog, b"[[]]"]), patch.object(pins, "discover", return_value=latest):
+            self.assertEqual("scanned", update.workflow("scan", policy, self.folder.parent, self.folder, self.report))
+        self.assertEqual(self.report["runnerLifecycle"], [dict(label="ubuntu-26.04", status="listed",
+                                                               announcements=[])])
+        self.assertEqual({"audit": 1}, self.report["counts"])
+        review, = self.report["majorReviews"]
+        self.assertIn("deploy.md", review["references"])
+        self.assertIn(compose, review["selectors"])
+        self.assertIn("/var/lib/postgresql/data", review["storage"])
+
+    def test_runner_retirement_and_unavailable_evidence(self):
+        catalog = (b"\n## Available Images\n| Ubuntu | x64 | `ubuntu-22.04` | tools |\n"
+                   b"| Ubuntu | x64 | `ubuntu-26.04` | tools |\n### Elsewhere\n"
+                   b"| Past | x64 | `ubuntu-20.04` | tools |\n")
+        notices = [[dict(number=1, title="Unrelated")],
+                   [dict(number=2, title="[Ubuntu] The Ubuntu 22 based runner images will begin deprecation")]]
+        labels = [dict(label="ubuntu-" + v + ".04") for v in ("22", "20", "22", "26")]
+        with patch.object(gh_client, "call", side_effect=[catalog, json.dumps(notices)]):
+            rows = github.runner_lifecycle(labels)
+        self.assertEqual(["unlisted", "review", "listed"], [r["status"] for r in rows])
+        self.assertEqual([2], rows[1]["announcements"])
+        for failure in (gh_client.GitHubRequestFailed("private"), b"bad table"):
+            with patch.object(gh_client, "call", side_effect=[failure]):
+                self.assertEqual(github.runner_lifecycle(labels[:1]), [dict(label="ubuntu-22.04", status="unknown")])
 
     def test_new_stage_in_configured_dockerfile_visible_on_no_updates(self):
         image = "base:1.0.0@sha256:" + "a" * 64
@@ -491,9 +1070,12 @@ class Workflow(unittest.TestCase):
     def test_missing_evidence_is_reported_without_exposing_registry_errors(self):
         Path("Dockerfile").write_text("FROM base:1.0.0@sha256:" + "a" * 64 + "\n")
         self.policy.update(delivery=dict(images=[dict(name="base", path="Dockerfile")]), groups=[])
-        with patch.object(pins, "discover", side_effect=ValueError("secret")):
-            update.workflow("scan", self.policy, self.folder.parent, self.folder, self.report)
+        update.save(Path(update.POLICY), self.policy)
+        with patch.object(pins, "discover", side_effect=ValueError("secret")), redirect_stdout(io.StringIO()):
+            update.perform("scan", self.folder.parent, self.folder, self.report)
         self.assertEqual(self.report["unknownSources"], ["image:base"])
+        self.assertIn("notice", self.report)
+        self.assertNotIn("followUps", self.report)
         self.assertNotIn("secret", json.dumps(self.report))
 
     def test_bad_configured_source_blocks_with_location_and_without_leaking_spec(self):
@@ -503,6 +1085,9 @@ class Workflow(unittest.TestCase):
         result = self.inventory("scan")
         self.assertEqual(result["status"], "blocked")
         self.assertIn("package.json", {g["path"] for g in result["extensionsNeeded"]})
+        self.assertEqual("ValueError", result["error"])
+        self.assertEqual(["complete-coverage", "investigate-local-and-shared-runner"], result["followUps"])
+        self.assertEqual(result["followUps"], self.status()["followUps"])
         self.assertNotIn("secret", json.dumps(result))
 
     def test_fix_exclude_rebuild_and_fast_forward(self):
@@ -585,6 +1170,47 @@ class Workflow(unittest.TestCase):
         self.assertEqual(update.git("show", heads[0] + ":manifest"), "ABC")
         self.assertEqual(update.git("show", heads[1] + ":manifest"), "A")
         self.assertEqual(update.git("rev-parse", "HEAD"), self.base)
+
+    def test_publish_preserves_literal_markdown_and_checks_readback(self):
+        body = "Run `./gradlew test`.\n\n$(echo example)"
+        url = "https://github.com/sample/project/pull/9"
+        title = "chore: update dependencies"
+        view = dict(headRefName="deps", headRefOid="head", baseRefName="main", baseRefOid=self.base,
+                    isCrossRepository=False, isDraft=False, state="OPEN", title=title, body=body)
+
+        def remote(args, **kwargs):
+            if args[2] == "view":
+                return json.dumps(view)
+            self.assertEqual(args[-2:], ["--body-file", "-"])
+            self.assertEqual(kwargs["input"], body)
+            self.assertNotIn(body, args)
+            return url
+
+        pr = github.PullRequest("sample/project", "deps", "main", self.base, dict(required=["build"]), remote)
+        scanner = Path("scanner.py").resolve()
+        scanner.write_text("""import sys
+from pathlib import Path
+if sys.argv[1] == "--text":
+    raw = sys.stdin.buffer.read()
+    Path("checked-" + str(len(list(Path().glob("checked-*"))))).write_bytes(raw)
+    if b"blocked" in raw:
+        sys.exit(1)
+else:
+    assert sys.argv[1:] == ["--outgoing", %r, "--tip", "head"]
+""" % self.base)
+        with patch.dict(os.environ, DEPENDENCY_PRIVACY_SCANNER=str(scanner)), \
+                patch.object(gh_client, "transport") as push:
+            with self.assertRaisesRegex(ValueError, "privacy review required"):
+                pr.publish("head", self.base, "blocked")
+            push.assert_not_called()
+            self.assertIsNone(pr.url)
+            pr.publish("head", self.base, body)
+            self.assertEqual(pr.url, url)
+            self.assertEqual([Path(f"checked-{i}").read_bytes() for i in range(3, 6)],
+                             [b"deps", title.encode(), body.encode()])
+            view["body"] = "changed"
+            with self.assertRaisesRegex(ValueError, "published PR text changed"):
+                pr.publish("head", "head", body)
 
     def test_pull_request(self):
         repo = "sample/project"

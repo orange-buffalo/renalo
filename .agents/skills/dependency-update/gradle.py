@@ -16,6 +16,10 @@ XML = "gradle/verification-metadata.xml"
 WRAPPER = "gradle/wrapper/gradle-wrapper.properties"
 JAR = "gradle/wrapper/gradle-wrapper.jar"
 VERSION = r"(\d+(?:\.\d+){1,3})"
+PLUGIN = (r'^[ \t]*(?:id|kotlin)\("([\w.-]+)"\)[ \t]+version[ \t]*'
+          r'(?P<paren>\()?[ \t]*"' + VERSION + r'"(?(paren)[ \t]*\))'
+          r'[ \t]*(?:apply[ \t]+false[ \t]*)?(?://.*)?$')
+PLATFORM = "io.micronaut.platform:micronaut-platform"
 
 
 def seed_distribution(root, home):
@@ -48,28 +52,65 @@ def seed_distribution(root, home):
         path.replace(archive)
 
 
+def declarations(root, path):
+    text = (root / path).read_text()
+    patterns = {
+        "plugin": PLUGIN,
+        "maven": r'^[ \t]*\w+\((?:platform\()?"([\w.-]+:[\w.-]+):' + VERSION + '"',
+        "micronaut": r'^\s*(micronaut)\s*\{\s*version\("' + VERSION + r'"\)',
+        "ktlint": r'^\s*(ktlint)\s*\{\s*version\.set\("' + VERSION + r'"\)',
+    }
+    for block in re.finditer(r"^[ \t]*ktlint\s*\{([^{}]*)", text, re.M):
+        setters = re.findall(r"\bversion\s*(?:\.\s*set\b|=)", block[1])
+        if setters:
+            require(len(setters) == 1 and re.match(patterns["ktlint"], block[0]),
+                    "unsupported ktlint version")
+    for kind, pattern in patterns.items():
+        for match in re.finditer(pattern, text, re.M):
+            name, current = match[1], match[match.re.groups]
+            if kind == "plugin":
+                if match[0].lstrip().startswith("kotlin("):
+                    name = "org.jetbrains.kotlin." + name
+                name = f"{name}:{name}.gradle.plugin"
+            elif kind == "micronaut":
+                name = PLATFORM
+            elif kind == "ktlint":
+                name = "com.pinterest.ktlint:ktlint-cli"
+            yield ("maven" if kind == "ktlint" else kind), name, current, path, match.start(match.re.groups)
+
+    if re.search(r"^\s*micronaut\s*\{\s*version\.set\(", text, re.M):
+        require(path == "build.gradle.kts" and re.search(
+            r"^val micronautVersion: String by project$", text, re.M) and re.search(
+            r"^\s*micronaut\s*\{\s*version\.set\(micronautVersion\)\s*$", text, re.M),
+            "unsupported Micronaut project property")
+        props = root / "gradle.properties"
+        require(not props.is_symlink(), "linked Gradle properties")
+        data = props.read_text()
+        match = re.search(r"^micronautVersion=" + VERSION + "$", data, re.M)
+        require(match and len(re.findall(r"^\s*micronautVersion\b", data, re.M)) == 1,
+                "expected one literal micronautVersion")
+        yield "micronaut", PLATFORM, match[1], "gradle.properties", match.start(1)
+
+    # Never silently drop literal pins when a project adopts a new version syntax.
+    for line in text.splitlines():
+        if re.match(r'^\s*(?:(?:id|kotlin)\("[\w.-]+"\)\s+version\b|\w+\((?:platform\()?"[\w.-]+:[\w.-]+:)', line):
+            require(any(re.match(pattern, line) for pattern in patterns.values()),
+                    f"unsupported Gradle version in {path}")
+
+
 def scan(root, config):
     for path in config["files"]:
-        text = (root / path).read_text()
-        patterns = {
-            "plugin": r'^\s*id\("([\w.-]+)"\)\s+version\s+"' + VERSION + '"',
-            "maven": r'^[ \t]*\w+\((?:platform\()?"([\w.-]+:[\w.-]+):' + VERSION + '"',
-            "micronaut": r'^\s*(micronaut)\s*\{\s*version\("' + VERSION + r'"\)',
-        }
-        for kind, pattern in patterns.items():
-            for match in re.finditer(pattern, text, re.M):
-                name, current = match.groups()
-                if kind == "plugin":
-                    name = f"{name}:{name}.gradle.plugin"
-                if kind == "micronaut":
-                    name = "io.micronaut.platform:micronaut-platform"
-                yield dict(kind=kind, name=name, current=current, path=path,
-                           id=f"{kind}:{name}", offset=match.start(2))
-        # Never silently drop literal pins when a project adopts a new version syntax.
-        for line in text.splitlines():
-            if re.match(r'^\s*(?:id\("[\w.-]+"\)\s+version\b|\w+\((?:platform\()?"[\w.-]+:[\w.-]+:)', line):
-                require(any(re.match(pattern, line) for pattern in patterns.values()),
-                        f"unsupported Gradle version in {path}: {line.strip()[:100]}")
+        found = {}
+        for kind, name, current, source, offset in declarations(root, path):
+            key = f"{kind}:{name}"
+            if key in found:
+                item = found[key]
+                require(kind == "maven" and item["current"] == current,
+                        f"inconsistent or repeated Gradle pin: {key}")
+                item.setdefault("otherOffsets", []).append(offset)
+            else:
+                found[key] = dict(kind=kind, name=name, current=current, path=source, id=key, offset=offset)
+        yield from found.values()
     if config.get("wrapper"):
         text = (root / WRAPPER).read_text()
         match = re.search(r"^distributionUrl=https\\://services\.gradle\.org/distributions/gradle-"
@@ -115,13 +156,12 @@ def delta(old, new, cutoff):
     return parallel(lambda key: evidence(key, cutoff), sorted(new.keys() - old.keys()))
 
 
-def apply(root, items, cutoff, state, command, config):
-    xml = root / XML
-    old = inventory(xml)
-    files = {XML}
-    for item in sorted(items, key=lambda i: -i["offset"]):
-        path = root / item["path"]
-        text, offset, v = path.read_text(), item["offset"], item["latest"]
+def edit_pins(root, items):
+    files = set()
+    edits = [(offset, item) for item in items for offset in [item["offset"], *item.get("otherOffsets", [])]]
+    for offset, item in sorted(edits, key=lambda pair: -pair[0]):
+        path, v = root / item["path"], item["latest"]
+        text = path.read_text()
         require(text[offset:].startswith(item["current"]), "stale Gradle selection")
         text = text[:offset] + v + text[offset + len(item["current"]):]
         if item["kind"] == "wrapper":
@@ -135,6 +175,13 @@ def apply(root, items, cutoff, state, command, config):
             files.add(JAR)
         path.write_text(text)
         files.add(item["path"])
+    return files
+
+
+def apply(root, items, cutoff, state, command, config):
+    xml = root / XML
+    old = inventory(xml)
+    files = edit_pins(root, items) | {XML}
 
     state.mkdir()
     expected = {name: (root / name).read_bytes() for name in files - {XML}}

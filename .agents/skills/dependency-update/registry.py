@@ -163,7 +163,8 @@ def decide(item, cutoff, policy, observations=None):
         item.update(pins.discover(item) if delivery else discover(item))
         v = item["latest"]
         current = item["current"]
-        if item.get("mutable"):
+        owned = pins.first_party(item, policy.get("delivery", {}))
+        if item.get("mutable") and not owned:
             # Publication alone cannot date the commit behind a movable tag.
             record = (observations or {}).get(item["id"], {})
             if (record.get("version"), record.get("sha")) != (v, item["identity"]):
@@ -176,7 +177,14 @@ def decide(item, cutoff, policy, observations=None):
         if (v == current and item.get("pinned") and item["pinned"] != item["identity"]
                 and item["kind"] != "image"):
             raise ValueError("published identity changed for pinned version")
-        if v == current and not item.get("legacy") and (not delivery or item.get("pinned") == item["identity"]):
+        if item.get("missingDate"):
+            raise ValueError("cannot date the new GHCR digest; check read:packages access")
+        if item.get("helper") and v != current and (
+                item["installedTag"]["identity"] != item["pinned"]
+                or timestamp(item["installedTag"]["published"]) > cutoff):
+            status = "audit"
+            item["reason"] = "installed helper tag changed or is still cooling"
+        elif v == current and not item.get("legacy") and (not delivery or item.get("pinned") == item["identity"]):
             status = "current"
         elif item["id"] in policy.get("manual", {}):
             status = "audit"
@@ -184,6 +192,9 @@ def decide(item, cutoff, policy, observations=None):
         elif item.get("reviewMajor") and v.split(".")[0] != current.split(".")[0]:
             status = "audit"
             item["reason"] = "major migration requires review"
+        elif owned:
+            require(timestamp(item["published"]) <= time.time(), "future release timestamp")
+            status = "ready"
         elif timestamp(item["published"]) > cutoff or (
                 "observed" in item and timestamp(item["observed"]) > cutoff):
             status = "cooling"

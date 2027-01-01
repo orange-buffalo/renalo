@@ -1,6 +1,10 @@
 """Push only a dedicated branch. Bind approvals and logs to the current PR head."""
 import json
+import os
+from pathlib import Path
 import re
+import subprocess
+import sys
 import time
 
 import gh_client
@@ -15,6 +19,50 @@ def fetch(repo, base, run):
         require(url in ("https://github.com/" + repo, "git@github.com:" + repo),
                 "unexpected origin")
     gh_client.transport(repo, "fetch", "--no-tags", "refs/heads/" + base)
+
+
+def runner_lifecycle(labels):
+    """Check literal labels against the published table and open announcements."""
+    names = sorted({row["label"] for row in labels})
+    if not names:
+        return []
+    event("check hosted runner support and retirement announcements")
+    try:
+        readme = gh_client.call("api", "--hostname", "github.com", "-H",
+                                "Accept: application/vnd.github.raw+json",
+                                "repos/actions/runner-images/contents/README.md").decode()
+        rows = readme.split("\n## Available Images\n", 1)[1].split("\n#", 1)[0]
+        listed = {label: line.lower() for line in rows.splitlines() if line.startswith("|")
+                  and len(line.split("|")) >= 6 for label in re.findall(r"`([^`]+)`", line.split("|")[3])}
+        pages = json.loads(gh_client.call("api", "--hostname", "github.com", "--paginate", "--slurp",
+                                         "repos/actions/runner-images/issues?labels=Announcement&state=open&per_page=100"))
+        require(listed and isinstance(pages, list) and pages and all(isinstance(p, list) for p in pages),
+                "unexpected runner catalog")
+        notices = {}
+        for page in pages:
+            for issue in page:
+                require(isinstance(issue, dict) and type(issue["number"]) is int
+                        and isinstance(issue["title"], str), "unexpected runner announcement")
+                if "pull_request" not in issue:
+                    notices[issue["number"]] = issue["title"].lower()
+    except (gh_client.GitHubRequestFailed, gh_client.GitHubAuthRequired, ValueError, KeyError,
+            IndexError, TypeError):
+        return [dict(label=name, status="unknown") for name in names]
+
+    results = []
+    for name in names:
+        os_name, version, *_ = name.split("-")
+        major = version.split(".")[0]
+        # Announcements use both YAML labels and prose, e.g. "Ubuntu 22 based runners".
+        line = rf"\b{os_name}[- ]+(?:server )?{major}\b"
+        issues = [number for number, title in notices.items()
+                  if re.search(r"deprecat|retir|unsupported|brownout|end.of.(?:life|support)|remov", title)
+                  and (re.search(line, title) or (os_name in title and not re.search(r"\b\d{2,4}\b", title)))]
+        status = "listed" if name in listed else "unlisted"
+        if issues or re.search(r"deprecat|retir|preview|beta", listed.get(name, "")):
+            status = "review"
+        results.append(dict(label=name, status=status, announcements=sorted(issues)))
+    return results
 
 
 def check_progress(pr, required):
@@ -58,6 +106,18 @@ def verdict(pr, required):
     return sorted(failed)
 
 
+def check_publication(branch, title, body, base, head):
+    local = Path(__file__).resolve().parents[1] / "privacy-review/scan.py"
+    scanner = Path(os.environ.get("DEPENDENCY_PRIVACY_SCANNER", local))
+    require(scanner.is_absolute() and scanner.is_file(), "missing privacy scanner for publication")
+    command = [sys.executable, "-IB", str(scanner)]
+    for scope, text in [(("--text",), value) for value in (branch, title, body)] + [
+            (("--outgoing", base, "--tip", head), "")]:
+        result = subprocess.run([*command, *scope], input=text.encode(), timeout=90,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        require(result.returncode == 0, "privacy review required before publication")
+
+
 class PullRequest:
     def __init__(self, repo, branch, base, sha, policy, run):
         require(re.fullmatch(r"[\w.-]+/[\w.-]+", repo), "invalid GitHub repository")
@@ -65,8 +125,8 @@ class PullRequest:
         self.repo, self.branch, self.base, self.sha = repo, branch, base, sha
         self.policy, self.run, self.url = policy, run, None
 
-    def gh(self, *args):
-        return self.run(["gh", *args])
+    def gh(self, *args, **kwargs):
+        return self.run(["gh", *args], **kwargs)
 
     def check_open(self):
         pulls = json.loads(self.gh("pr", "list", "--repo", self.repo, "--base", self.base,
@@ -77,7 +137,7 @@ class PullRequest:
 
     def view(self, head):
         fields = ("baseRefName,baseRefOid,headRefOid,headRefName,isCrossRepository,isDraft,"
-                  "state,statusCheckRollup,reviewDecision,mergeStateStatus,number")
+                  "state,statusCheckRollup,reviewDecision,mergeStateStatus,number,title,body")
         pr = json.loads(self.gh("pr", "view", self.url, "--json", fields))
         require(pr["headRefName"] == self.branch and pr["headRefOid"] == head
                 and pr["baseRefName"] == self.base and pr["baseRefOid"] == self.sha
@@ -86,17 +146,22 @@ class PullRequest:
         return pr
 
     def publish(self, head, previous, body):
+        title = "chore: update dependencies"
         if self.url:
-            self.view(previous)
+            title = self.view(previous)["title"]
+        check_publication(self.branch, title, body, self.sha, head)
         gh_client.transport(self.repo, "push", f"{head}:refs/heads/{self.branch}")
         if self.url:
-            self.gh("pr", "edit", self.url, "--body", body)
+            self.gh("pr", "edit", self.url, "--body-file", "-", input=body)
         else:
             self.url = self.gh("pr", "create", "--repo", self.repo, "--base", self.base,
-                               "--head", self.branch, "--title", "chore: update dependencies",
-                               "--body", body)
+                               "--head", self.branch, "--title", title,
+                               "--body-file", "-", input=body)
             require(re.fullmatch(f"https://github.com/{re.escape(self.repo)}/pull/[0-9]+", self.url),
                     "unexpected PR URL")
+        published = self.view(head)
+        require(published["title"] == title and published["body"].replace("\r\n", "\n") == body,
+                "published PR text changed; inspect the existing PR")
 
     def wait(self, head, folder):
         timeout = self.policy.get("timeout", 3600)

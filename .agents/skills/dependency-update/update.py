@@ -16,11 +16,13 @@ import xml.etree.ElementTree as ET
 import bun
 import gh_client
 import gradle
+import indirect
 import investigate
+import jdk
 import pins
 import progress
 import sources
-from github import PullRequest, fetch
+from github import PullRequest, fetch, runner_lifecycle
 from progress import event, save
 from registry import SECONDS, decide, parallel, require, starvation, timestamp, utc
 
@@ -58,11 +60,7 @@ def builder(cache, folder, sdkman_root=None):
                    JAVA_TOOL_OPTIONS="-Duser.home=" + str(cache),
                    BUN_INSTALL_CACHE_DIR=str(cache / "bun"), **extra)
         if sdkman_root is not None:
-            candidate = pins.sdkman_pin((sdkman_root / ".sdkmanrc").read_text())["current"]
-            sdk = Path(os.environ.get("SDKMAN_DIR", Path.home() / ".sdkman"))
-            home = Path(os.environ.get("SDKMAN_CANDIDATES_DIR", sdk / "candidates")) / "java" / candidate
-            require(home.is_absolute() and (home / "bin/java").is_file(),
-                    f"install SDKMAN java {candidate} before local verification")
+            home = jdk.ensure(sdkman_root)
             env.update(JAVA_HOME=str(home), PATH=str(home / "bin") + os.pathsep + env["PATH"])
         if args[0] == "./gradlew":
             gradle.seed_distribution(cwd, cache / "gradle")
@@ -111,6 +109,7 @@ def plan_local(root, policy, report):
     if "delivery" in policy:
         with adapter(report, POLICY, "delivery workflows, tools or images"):
             items.extend(pins.scan(root, policy["delivery"]))
+    indirect.align_jdbc(policy, items, report)
     return items
 
 
@@ -122,11 +121,18 @@ def plan(root, policy, cutoff, history, report):
     keys = {i["id"] for i in items}
     require(items and len(items) == len(keys), "empty or duplicate dependency inventory")
     require(policy.get("manual", {}).keys() <= keys, "missing manual dependency")
+    if report.get("runnerLabels"):
+        report["runnerLifecycle"] = runner_lifecycle(report["runnerLabels"])
     observations = history.with_name("action-refs.json")
     refs = json.loads(observations.read_text()) if observations.exists() else {}
     event("check highest stable versions and publication dates", pins=len(items))
     parallel(progress.track_lookups(items, lambda i: decide(i, cutoff, policy, refs)), items)
     for item in items:
+        if item.get("jdbc"):
+            indirect.check_jdbc(item, cutoff)
+        if (item.get("reviewMajor") and item.get("latest")
+                and item["latest"].split(".")[0] != item["current"].split(".")[0]):
+            report.setdefault("majorReviews", []).append(migration_review(root, item))
         if item["status"] == "unknown":
             report.setdefault("unknownSources", []).append(item["id"])
     save(observations, refs)
@@ -137,12 +143,36 @@ def plan(root, policy, cutoff, history, report):
         require(set(ids) <= keys and not seen.intersection(ids), "invalid alignment group")
         seen.update(ids)
         members = [i for i in items if i["id"] in ids]
+        require(not any(i.get("agentEdit") for i in members), "agent-edited images cannot be grouped")
         if any(i["status"] not in ("ready", "current") for i in members) or len({
                 i.get("alignment", i.get("latest")) for i in members}) != 1:
             for i in members:
                 if i["status"] == "ready":
                     i.update(status="audit", reason="alignment group blocked")
     return items
+
+
+def migration_review(root, item):
+    """Surface deployment consumers even if the configured selector is a test fixture."""
+    paths = sorted(item["paths"])
+    names = [Path(path).name for path in paths]
+    docs = []
+    files = git("ls-files", "--cached", "--others", "--exclude-standard", "-z", cwd=root)
+    for path in files.split("\0"):
+        file = root / path
+        if file.suffix.lower() not in (".md", ".mdx", ".rst", ".adoc", ".txt"):
+            continue
+        if file.resolve() != file or not file.is_file():
+            continue
+        text = file.read_text(errors="replace").lower()
+        if any(name.lower() in text for name in names) or item["name"].lower() in text:
+            docs.append(path)
+    review = dict(id=item["id"], selectors=paths, references=sorted(docs),
+                  check="Trace deployment examples, persistent mounts, backup and upgrade or restore steps.")
+    if item["name"] == "postgres" and int(item["current"].split(".")[0]) < 18 <= int(item["latest"].split(".")[0]):
+        review["storage"] = ("PostgreSQL 18+ default: mount /var/lib/postgresql, not /var/lib/postgresql/data. "
+                             "Check PGDATA overrides and commented examples. Existing data needs migration.")
+    return review
 
 
 def resolve(root, active, policy, cutoff, folder, run):
@@ -242,7 +272,10 @@ def workflow(mode, policy, state, folder, report, response=None):
         report["pins"] = len(items)
         return "inventory"
     gate, base = policy["gate"], policy["base"]
-    require(gate["type"] in ("github", "local"), "configure a build gate")
+    if gate["type"] == "inventory-only" and mode != "scan":
+        report["diagnostic"] = "Inventory-only policy: use inventory or scan. Verification and automation need a build gate."
+        return "blocked"
+    require(gate["type"] in ("github", "local", "inventory-only"), "configure a build gate")
     delivery = policy.get("delivery", {})
     if (gate["type"] == "github" or delivery.get("workflows") or delivery.get("sdkman") or "gradle" in policy
             or any(i["name"] in ("oven/bun", "eclipse-temurin") for i in delivery.get("images", []))):
@@ -289,8 +322,24 @@ def workflow(mode, policy, state, folder, report, response=None):
         save(folder / "plan.json", items)
         report["counts"] = dict(Counter(i["status"] for i in items))
         report["attention"] = [i["id"] for i in items if i["status"] in ("unknown", "audit")]
-        active = [i for i in items if i["status"] == "ready"]
-        event("eligibility decided", eligible=len(active), pins=len(items))
+        ready = [i for i in items if i["status"] == "ready"]
+        edits = [i["id"] for i in ready if i.get("agentEdit")]
+        if edits:
+            report["agentUpdates"] = edits
+            report["attention"].extend(edits)
+            overrides = {indirect.HELPER_KEYS[i["name"]]: f'{i["name"]}:{i["latest"]}' for i in ready
+                         if i.get("helper") and i["name"] in indirect.HELPER_KEYS}
+            if overrides:
+                report["helperOverrides"] = overrides
+        active = [i for i in ready if not i.get("agentEdit")]
+        event("eligibility decided", eligible=len(ready), pins=len(items))
+        if mode != "scan" and report.get("selectorReview"):
+            report["diagnostic"] = "Review Testcontainers selectors before applying updates. Nothing was applied."
+            return "agent-updates-required"
+        if edits and (mode == "run" or (mode == "verify" and not active)):
+            report["diagnostic"] = ("Image selectors require agent edits. Nothing was applied. "
+                                    "Check plan.json and follow the agent update steps in SETUP.md.")
+            return "agent-updates-required"
         if mode == "scan" or not active:
             return "scanned" if mode == "scan" else "no-updates"
     if pr and not report.get("pr"):
@@ -414,7 +463,11 @@ def main():
 
 def perform(mode, state, folder, report, response=None):
     try:
-        policy = json.loads(Path(POLICY).read_text())
+        if mode == "inventory" and not os.path.lexists(POLICY):
+            sources.record(report, POLICY, "missing dependency policy")
+            policy = {}
+        else:
+            policy = json.loads(Path(POLICY).read_text())
         report["status"] = workflow(mode, policy, state, folder, report, response)
     except Exception as exc:
         with (folder / "error.log").open("w") as log:
@@ -422,8 +475,29 @@ def perform(mode, state, folder, report, response=None):
             if isinstance(exc, subprocess.CalledProcessError):
                 print(exc.stderr, file=log)
         report.update(status="blocked", error=type(exc).__name__)
-    if report.get("extensionsNeeded") or report.get("unknownSources"):
-        report["notice"] = "Incomplete dependency coverage. Review reported sources and schedule adapter extensions."
+    followups = []
+    if report.get("extensionsNeeded"):
+        report["notice"] = "Incomplete dependency coverage. Some sources were not checked. See SETUP.md for integration."
+        followups.append("complete-coverage")
+    elif report.get("unknownSources"):
+        report["notice"] = "Missing release evidence. Defer the affected pins and check the registry results."
+    if any(row["status"] != "listed" for row in report.get("runnerLifecycle", [])):
+        report["notice"] = (report.get("notice", "") + " Check hosted runner support and announcements "
+                             "in runnerLifecycle. No runner label was changed.").strip()
+    if report.get("majorReviews"):
+        report["notice"] = (report.get("notice", "") + " Review deployment and persistent data implications "
+                             "in majorReviews before changing major versions.").strip()
+    if report.get("selectorReview"):
+        report["notice"] = (report.get("notice", "") + " Review Testcontainers selectors, verify each runtime "
+                            "and refresh the fingerprint after checking the helper list. See SETUP.md.").strip()
+    if report.get("error") == "ProvisioningError":
+        report["diagnostic"] = "SDKMAN could not prepare the pinned JDK. Check SDKMAN and the exact candidate."
+    elif report.get("error") and report["error"] not in (
+            "GitHubAuthRequired", "GitHubRequestFailed", "CalledProcessError", "TimeoutExpired"):
+        followups.append("investigate-local-and-shared-runner")
+    if followups:
+        report["followUps"] = followups
+        event("dependency follow-up needed", followUps=followups)
     save(folder / "summary.json", report)
     event(report["status"])
     brief = {k: v for k, v in report.items() if k != "active"}

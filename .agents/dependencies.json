@@ -5,8 +5,17 @@
   "bun": ["docs/user", "ui"],
   "delivery": {
     "workflows": [".github/workflows/build.yml"],
-    "actions": ["actions/checkout", "oven-sh/setup-bun", "gradle/actions", "actions/upload-artifact", "docker/login-action"],
+    "actions": ["actions/checkout", "orange-buffalo/ci-actions", "gradle/actions", "actions/upload-artifact", "docker/login-action"],
+    "firstPartyActions": {"orange-buffalo/ci-actions": 4532247},
     "sdkman": true,
+    "testcontainers": {
+      "version": "2.0.5",
+      "selectors": "30a8ca05518689fc51c07bb4741557ca0ed8a2a528716fbc975008896d6e404e",
+      "images": [
+        "testcontainers/ryuk:0.14.0@sha256:7c1a8a9a47c780ed0f983770a662f80deb115d95cce3e2daa3d12115b8cd28f0",
+        "alpine:3.17@sha256:8fc3dacfb6d69da8d44e42390de777e48577085db99aa4e4af35f483eb08b989"
+      ]
+    },
     "images": [
       {"path": "build.gradle.kts", "name": "eclipse-temurin", "suffix": "-jre"},
       {"path": "docs/user/Dockerfile", "name": "oven/bun"},
@@ -24,6 +33,7 @@
     "bun:docs/user:typescript": "Keep docs on TypeScript 6 until astro check supports TypeScript 7."
   },
   "groups": [
+    ["action:orange-buffalo/ci-actions/setup-java", "action:orange-buffalo/ci-actions/setup-bun"],
     ["tool:bun", "image:oven/bun"],
     ["tool:java", "image:eclipse-temurin-jre"],
     ["plugin:org.jetbrains.kotlin.jvm:org.jetbrains.kotlin.jvm.gradle.plugin", "plugin:org.jetbrains.kotlin.kapt:org.jetbrains.kotlin.kapt.gradle.plugin"],

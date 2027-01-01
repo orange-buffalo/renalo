@@ -1,10 +1,12 @@
 """Offline coverage hints, independent of registry lookups and version selection."""
 from fnmatch import fnmatchcase
+import hashlib
 import json
 from pathlib import Path
 import re
 
 import gradle
+import indirect
 import pins
 
 
@@ -34,6 +36,21 @@ INSTALL = re.compile(r"\b(?:curl|wget|bunx|npx|gh release download|docker (?:pul
                       r"(?:install|add|i|get)|apk add)\b")
 RUNNER = re.compile(r"ubuntu-\d{2}\.\d{2}(?:-arm)?|windows-\d{4}(?:-arm|-vs\d{4})?"
                     r"|macos-\d{2}(?:-intel|-large|-xlarge)?")
+GENERIC_IMAGE = re.compile(
+    r'''//[^\n]*|/\*[\s\S]*?\*/|"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|'''
+    r'\bGenericContainer\s*(?:<[^()\n;]*>)?\s*\(\s*"([^"\n]+)"')
+
+
+def image_refs(path, text, images):
+    """Only accept the exact selectors extracted by the registry adapter."""
+    for spec in images:
+        try:
+            item = pins.image(path, text, spec)
+        except (ValueError, KeyError):
+            continue  # The delivery adapter also reports malformed or ambiguous pins.
+        tag = "" if item.get("digestOnly") or item["name"] == pins.GRAAL else (
+            ":" + item["current"].replace("+", "_") + item["suffix"])
+        yield item["name"] + tag + "@" + item["pinned"]
 
 
 def record(report, path, source, line=None):
@@ -59,22 +76,17 @@ def inputs(policy):
     return paths
 
 
-def trusted_playwright(lines, number):
-    """Only accept the pinned test CLI's Chromium shell, never a general download."""
-    if number < 2:
-        return False
-    if [line.strip() for line in lines[number - 2:number + 1]] != [
-            "classpath = sourceSets.test.get().runtimeClasspath",
-            'mainClass.set("com.microsoft.playwright.CLI")',
-            'args("install", "--only-shell", "chromium")']:
-        return False
-    return any(re.fullmatch(r'testImplementation\("com\.microsoft\.playwright:playwright:'
-                            + gradle.VERSION + r'"\)', line.strip()) for line in lines)
+def task_files(lines, number, line):
+    # Gradle task inputs are not file-based dependency declarations.
+    return (number > 1 and lines[number - 2].strip() == "inputs"
+            and re.fullmatch(r'\.files\((?:[^()]|fileTree\("[\w./-]+"\))*\)', line))
 
 
 def inspect(root, files, policy, report):
     configured = inputs(policy)
     delivery = policy.get("delivery", {})
+    helpers = delivery.get("testcontainers")
+    selectors = []
     for path in sorted(files):
         file = root / path
         name = file.name
@@ -83,12 +95,17 @@ def inspect(root, files, policy, report):
             label for label, patterns in MANIFESTS.items()
             if any(fnmatchcase(name, pattern) for pattern in patterns.split())), None)
         images = [spec for spec in delivery.get("images", []) if spec["path"] == path]
-        if kind and path not in configured and not (kind == "container" and images):
+        local = delivery.get("composeBuildOutputs", {}).get(path)
+        if not (kind == "container" and "compose" in name and file.suffix in (".yml", ".yaml")
+                and isinstance(local, str) and re.fullmatch("[A-Z_][A-Z0-9_]*", local)):
+            local = None
+        if kind and path not in configured and not (kind == "container" and (images or local)):
             record(report, path, kind)
         if name in (".npmrc", ".yarnrc.yml"):
             record(report, path, "registry configuration")
         if not (kind in ("container", "Gradle", "GitHub Actions", "automation") or path in configured or images
-                or name in ("gradle.properties", "bunfig.toml", "Makefile")
+                or name in ("gradle.properties", "testcontainers.properties", "bunfig.toml", "Makefile")
+                or name.endswith(".user.js")
                 or file.suffix in (".sh", ".bash", ".java", ".kt", ".yml", ".yaml", ".mdx")):
             continue
         if file.is_symlink() or not file.is_file():
@@ -116,6 +133,17 @@ def inspect(root, files, policy, report):
             continue
         stages = {"scratch"}
         lines = text.splitlines()
+        if file.suffix in (".java", ".kt", ".kts") and "GenericContainer" in text:
+            tracked = set(image_refs(path, text, images))
+            for match in GENERIC_IMAGE.finditer(text):
+                if match[1] and match[1] not in tracked:
+                    record(report, path, "unmanaged image", text.count("\n", 0, match.start()) + 1)
+        if helpers and (file.suffix in (".java", ".kt", ".gradle", ".kts", ".sh", ".bash", ".properties")
+                        or workflow):
+            selectors.extend(indirect.helper_inputs(path, lines))
+        helper_lines = indirect.inspect(root, path, lines, policy, report)
+        if name.endswith(".user.js"):
+            continue
         for number, raw in enumerate(lines, 1):
             line = raw.strip()
             if not line or line.startswith(("#", "//")):
@@ -129,12 +157,13 @@ def inspect(root, files, policy, report):
 
             if path == ".sdkmanrc" and not re.fullmatch(rf"java={pins.SDK}", raw):
                 gap("unsupported SDKMAN entry")
+            if (workflow or name in ("action.yml", "action.yaml")) and re.match(
+                    r"""(?:-\s+)?(?:uses|'uses'|"uses")\s*:""", line):
+                match = re.search(r"uses: +([\w.-]+/[\w.-]+)(?:/[\w.-]+)*@"
+                                  rf"(?:{pins.SHA} # )?v{pins.SEMVER}$", line)
+                if not match or match[1] not in delivery.get("actions", []) or path not in delivery.get("workflows", []):
+                    gap("unconfigured or unsupported action")
             if workflow:
-                if re.match(r"(?:-\s+)?uses\s*:", line):
-                    match = re.search(r"uses: +([\w.-]+/[\w.-]+)(?:/[\w.-]+)*@"
-                                      rf"(?:{pins.SHA} # )?v{pins.SEMVER}$", line)
-                    if not match or match[1] not in delivery.get("actions", []):
-                        gap("unconfigured or unsupported action")
                 tool = re.match(r"([\w-]+)-version:", line)
                 if tool and not (tool[1] in ("java", "bun") and f"/setup-{tool[1]}@" in text):
                     gap("workflow toolchain")
@@ -156,29 +185,39 @@ def inspect(root, files, policy, report):
             if path in policy.get("gradle", {}).get("files", []):
                 if re.search(r"\b(?:(?:maven|ivy)\s*[{(]|mavenLocal\(|google\(|flatDir|jcenter\()", line):
                     gap("additional Gradle repository")
-                if re.search(r"\b(?:alias|files|fileTree|includeBuild)\(|\blibs\.|^kotlin\(.+\)\s+version", line):
+                if (re.search(r"\b(?:alias|includeBuild)\(|\blibs\.", line)
+                        or (re.search(r"\b(?:files|fileTree)\(", line) and not task_files(lines, number, line))
+                        or (re.match(r"^kotlin\(.+\)\s+version", line) and not re.fullmatch(gradle.PLUGIN, line))):
                     gap("indirect Gradle declaration")
                 if re.match(r"\w*(?:implementation|api|runtimeOnly|compileOnly|kapt|classpath|annotationProcessor)\(",
                             line, re.I) and not re.match(r'^\w+\((?:platform\()?"[\w.-]+:[\w.-]+(?::'
                                                         + gradle.VERSION + r')?"\)', line):
                     gap("computed Gradle dependency")
                 if "com.microsoft.playwright.CLI" in line and '"install"' in text:
-                    if trusted_playwright(lines, number):
-                        accepted("Chromium headless shell via pinned Playwright Java")
+                    if re.search(r'^\s*\w+\("com\.microsoft\.playwright:playwright:'
+                                 + gradle.VERSION + r'"\)', text, re.M):
+                        accepted("Playwright-managed installation")
                     else:
-                        gap("Playwright browser download")
+                        gap("Missing Playwright package pin")
             stage = re.match(r"FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?", line, re.I) \
                 if kind == "container" else None
             if kind == "container":
+                if "compose" in name and re.match(r"""(?:build|'build'|"build")\s*:""", line):
+                    gap("unreviewed Compose build context")
                 copy = re.search(r"^COPY\s+.*?--from=(\S+)", line, re.I)
                 if copy and not copy[1].isdigit() and copy[1] not in stages:
                     gap("external COPY image")
                 if re.match(r"ADD\s+.*(?:https?://|git@)", line, re.I):
                     gap("external ADD download")
             ref = re.match(r"""(?:image\s*[:=]|container:)\s*["']?([^"'\s]+)""", line)
-            if stage or ref or "@sha256:" in line or "DockerImageName.parse(" in line:
+            native_pin = (path.endswith((".gradle.kts", ".gradle")) and re.fullmatch(
+                rf'graalImage\.set\("{re.escape(pins.GRAAL)}@{pins.DIGEST}"\)', line))
+            if number not in helper_lines and not native_pin and (
+                    stage or ref or "@sha256:" in line or "DockerImageName.parse(" in line):
                 value = (stage or ref)[1] if stage or ref else line
-                if (value not in stages and not value.startswith("ghcr.io/" + policy["gate"].get("repo", "") + ":${")
+                if local and line == "image: ${" + local + "}":
+                    accepted("Local Compose build output")
+                elif (value not in stages and not value.startswith("ghcr.io/" + policy.get("gate", {}).get("repo", "") + ":${")
                         and not any(re.search(r"(?<![\w./-])" + re.escape(spec["name"])
                                               + r"(?::[\w.-]+)?@" + pins.DIGEST, value) for spec in images)):
                     gap("unmanaged image")
@@ -191,3 +230,9 @@ def inspect(root, files, policy, report):
                 elif not (re.fullmatch(r"(?:RUN |run: )?bun install --frozen-lockfile", line)
                           or (workflow and line.startswith(("gh release download 'jdk-", "gh release download 'bun-v")))):
                     gap("external install or download")
+    if helpers:
+        digest = hashlib.sha256(json.dumps(selectors).encode()).hexdigest()
+        if helpers.get("selectors") != digest:
+            report.setdefault("selectorReview", []).append(dict(
+                path=".agents/dependencies.json", source="Refresh Testcontainers helper list",
+                fingerprint=digest, inputs=sorted({path for path, _ in selectors})))

@@ -24,7 +24,10 @@ sdk env
 Run `sdk env` in each new shell. Repeat the install step when the pin changes.
 Set your IDE's Gradle JVM to the same JDK. Gradle checks the running JVM against
 `.sdkmanrc` and uses it for Java and Kotlin without downloading a toolchain.
-CI activates the same candidate.
+CI uses [ci-actions](https://github.com/orange-buffalo/ci-actions) to activate
+the same candidate and check Bun against the SHA-256 in the workflow. Pin both
+actions to the same release commit. Verified first-party releases can be used
+immediately. Bun and Temurin still have a 72-hour minimum release age.
 
 ## Local Application Configuration
 
