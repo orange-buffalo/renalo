@@ -13,6 +13,7 @@ from registry import npm, numeric, request, require, timestamp, utc
 KINDS = {"action", "tool", "image"}
 HUB = "https://hub.docker.com/v2/repositories"
 SEMVER = r"\d+\.\d+\.\d+"
+UBUNTU = r"\d{2}\.(?:04|10)"
 JDK = r"\d+\.\d+\.\d+(?:\.\d+)?\+\d+"
 SDK = r"\d+(?:\.\d+){0,3}(?:\+\d+)?-tem"
 CATALOG = "https://api.sdkman.io/2/candidates/java/linuxx64/versions/list?current=&installed="
@@ -170,7 +171,8 @@ def image(path, text, spec):
                     pinned=digest, paths=[path], agentEdit=True)
     require(re.fullmatch(r"[\w-]+(?:/[\w-]+)?", name) and re.fullmatch(r"[-.\w]*", suffix),
             "invalid image selector")
-    pattern = {"postgres": r"\d+\.\d+", "eclipse-temurin": JDK.replace(r"\+", "_")}.get(name, SEMVER)
+    pattern = {"postgres": r"\d+\.\d+", "ubuntu": UBUNTU,
+               "eclipse-temurin": JDK.replace(r"\+", "_")}.get(name, SEMVER)
     prefix = r"(?<![\w./-])" + re.escape(name)
     label = name + suffix
     if spec.get("digestOnly"):
@@ -182,7 +184,8 @@ def image(path, text, spec):
                              text, label).groups()
     return dict(id="image:" + label, kind="image", name=name, suffix=suffix,
                 current=tag.replace("_", "+"), pinned=digest, paths=[path],
-                digestOnly=spec.get("digestOnly", False), reviewMajor=name == "postgres" or spec.get("reviewMajor", False))
+                digestOnly=spec.get("digestOnly", False),
+                reviewMajor=name in ("postgres", "ubuntu") or spec.get("reviewMajor", False))
 
 
 def scan(root, config):
@@ -395,6 +398,21 @@ def hub_latest(repo, name, suffix):
     return max(versions, key=version)
 
 
+def ubuntu_release(current):
+    # Registry tags also include unreleased development images. Preserve LTS.
+    lts = current.endswith(".04") and int(current[:2]) % 2 == 0
+    catalogue = request("https://changelogs.ubuntu.com/meta-release").decode()
+    versions = []
+    for entry in re.split(r"\n\s*\n", catalogue.strip()):
+        if not re.search(r"^Supported: 1$", entry, re.M):
+            continue
+        match = single(rf"^Version: ({UBUNTU})(?:\.\d+)?( LTS)?$", entry, "Ubuntu release")
+        if not lts or match[2]:
+            versions.append(match[1])
+    require(versions, "no supported Ubuntu release")
+    return max(versions, key=version)
+
+
 def docker(item):
     if item["name"] == GRAAL:
         return graal(item)
@@ -402,6 +420,8 @@ def docker(item):
     repo = name if "/" in name else "library/" + name
     if name == "oven/bun":
         latest = tool("bun")["latest"]
+    elif name == "ubuntu":
+        latest = ubuntu_release(item["current"])
     elif name == "eclipse-temurin":
         latest = tool("java", item["current"].split(".")[0], archive_pin=False)["latest"]
     else:

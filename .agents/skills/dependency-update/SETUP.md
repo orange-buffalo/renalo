@@ -53,7 +53,9 @@ sources. Example `.agents/dependencies.json`:
 - Check the Playwright dependency in every project. Its browser downloads
   and OS packages inherit its cooldown, including implicit downloads and
   `install --with-deps`. Skip separate verification, age checks and audits
-  for those downloads. Check independently installed packages as usual.
+  for those downloads. Accept OS packages installed from the distribution's
+  own repositories without separate checks or audits. Third-party package
+  sources, direct downloads and base image pins still require review.
 - For a GitHub gate, identify the checks covering builds, suites and packaging.
   Use the actual `workflow name/job name` values. Configure
   `origin` for GitHub.com and authenticate `gh` with PR, check,
@@ -198,7 +200,7 @@ entries appear in `manualSources`; changed declarations require review.
 
 ## Baselines and coverage
 
-- Bun: use a tracked `bun.lock` v1 with SHA-512 public registry rows per independent
+- Bun: use a tracked `bun.lock` v1 or v2 with SHA-512 public registry rows per independent
   package. Numeric exact, caret and tilde direct specs in dependencies,
   devDependencies and optionalDependencies are supported. Use
   `minimumReleaseAge = 259200` under `[install]` after bootstrap. The runner
@@ -439,9 +441,12 @@ Example policy fragment:
   migrating setup actions. The runner host still supplies its own build tools.
 - Images require one literal `name:tag@sha256:…` per selector. Keep the
   specified variant. Use full numeric tags (three components, two for
-  PostgreSQL), or Temurin's `_build` format. For Testcontainers PostgreSQL
+  PostgreSQL and Ubuntu), or Temurin's `_build` format. For Testcontainers PostgreSQL
   set `digestOnly:true` and keep a `// PostgreSQL 18.7-bookworm;` marker.
-  For Bun and Temurin require the matching tool release tag, otherwise
+  For Ubuntu, check Canonical's supported releases (`changelogs.ubuntu.com/meta-release`),
+  keep LTS images on LTS and review release migrations. Docker Hub can
+  list development tags ahead of release. For Bun and Temurin require the
+  matching tool release tag. For other Docker Hub images
   query the public Docker Registry v2 tag list with an anonymous pull token.
   An incomplete list blocks selection. Check Docker Hub's exact manifest digest and
   `tag_last_pushed`, including same-tag rebuilds. `reviewMajor:true` flags
