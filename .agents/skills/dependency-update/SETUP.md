@@ -9,7 +9,14 @@ See `SKILL.md` for manual review and the decision protocol.
 ## Onboard once
 
 Use Linux, Python 3.11+, Git with a commit identity, the project's pinned
-tools and a trusted checkout. Inventory direct pins and build inputs first.
+tools and a trusted checkout. Check `status` and preserve pending work.
+Run `inventory` from the root even before the policy exists. It identifies
+missing configuration and potential sources without contacting registries.
+Compare it with the real build, test and delivery files. Follow the coverage
+and runner follow-up procedure in `SKILL.md` for gaps or failures.
+For live eligibility without a build gate, set `"gate":{"type":"inventory-only"}`
+with the real `base` and reviewed inputs. This allows `scan`, never
+`verify`, `run` or `resume`. Scanning contacts registries and writes reports.
 These adapters query public npm, Maven Central, the Gradle Plugin Portal,
 official Gradle endpoints, GitHub and Docker Hub. Only configure public projects using those
 sources. Example `.agents/dependencies.json`:
@@ -43,11 +50,10 @@ sources. Example `.agents/dependencies.json`:
 - Omit unused adapters. Use `.` for a root Bun package. `manual` maps exact
   `plan.json` IDs to hold reasons. `groups` contains disjoint lists of IDs
   that must target the same version and be excluded together.
-- The inventory trusts pinned Playwright Java to download its Chromium
-  headless shell. It records `acceptedSources` instead of a gap for
-  `install --only-shell chromium` via the test runtime classpath with a
-  literal `testImplementation` pin in the same configured Gradle file.
-  The browser binary is not independently verified. Other downloads still report.
+- Check the Playwright dependency in every project. Its browser downloads
+  and OS packages inherit its cooldown, including implicit downloads and
+  `install --with-deps`. Skip separate verification, age checks and audits
+  for those downloads. Check independently installed packages as usual.
 - For a GitHub gate, identify the checks covering builds, suites and packaging.
   Use the actual `workflow name/job name` values. Configure
   `origin` for GitHub.com and authenticate `gh` with PR, check,
@@ -79,6 +85,117 @@ sources. Example `.agents/dependencies.json`:
   narrow, non-sensitive production source paths for single-identifier import
   and method renames. Syntax checks cannot prove behavior; CI must cover it.
 
+## Indirect sources and review decisions
+
+`checkedSources` describes the checks actually performed:
+
+- For a `.user.js` metadata `@require` pointing to `raw.githubusercontent.com`
+  in `gate.repo`, use a full ancestor commit and a regular script whose
+  contents match both the index and checkout. This compares local Git
+  objects, not network availability. Fetch missing history before reviewing
+  gaps. Other URLs require integration.
+- For a Testcontainers PostgreSQL JDBC URL, list the YAML files under
+  `delivery.postgresJdbc`. Each needs one literal `url: jdbc:tc:postgresql:17.2:///db`
+  matching the configured `image:postgres` version. Inventory compares tags;
+  live planning also checks the installed tag's digest and publication
+  time against the image pin and cutoff. Inspect `jdbcTag` in `plan.json`.
+  Review image changes together; the runner won't update only one selector.
+
+### Testcontainers and native images
+
+Extract the actual helper tags from the selected Testcontainers version and
+project overrides once, including conditional helpers. Check which helpers
+the code uses. Record their exact Docker Hub manifest digests, for example:
+
+```json
+{
+  "delivery": {
+    "testcontainers": {
+      "version": "2.0.5",
+      "selectors": "<fingerprint from inventory after checking the list>",
+      "images": [
+        "testcontainers/ryuk:0.14.0@sha256:<64 hex digits>",
+        "alpine:3.17@sha256:<64 hex digits>",
+        "alpine/socat:1.7.4.3-r0@sha256:<64 hex digits>"
+      ]
+    },
+    "images": [
+      {"path": "build.gradle.kts", "name": "ghcr.io/graalvm/native-image-community", "tag": "25i6-25.0.5.1-ol9"}
+    ]
+  }
+}
+```
+
+Omit unused entries. Include Socat for exposed Compose services. Add other
+reviewed public Docker Hub helpers with numeric `x.y.z` tags and exact
+digests to the same list (for example `testcontainers/sshd` for host port
+exposure). Keep private names out of this public registry lookup. Refresh
+the list when changing the library, configuration or code that selects
+helpers. The list records what runs; it doesn't override the library.
+Inventory checks literal Gradle pins for the core library and `2.x.y`
+`testcontainers-*` modules, even when the modules bring in core transitively.
+BOMs and platforms alone don't establish helper use. Check the resolved
+core version before recording the list. Inventory checks exposed Compose
+services for Socat in files using explicit, aliased, wildcard or fully
+qualified Testcontainers `ComposeContainer` references. It also recognizes
+simple `testcontainers.properties` overrides.
+Changes to recognized selection sites, classpath properties or CI overrides
+require a `selectorReview`. Inspect the changed inputs, including removed
+helpers. Review dynamic selectors and environment overrides outside the
+repo separately. Unknown substitutions or untracked images still require
+coverage review. Don't approve a fingerprint just to clear a report.
+`scan` compares installed tags and the highest stable tags, including
+four-part Socat releases with numeric `-r` revisions, by digest and age.
+
+Micronaut-selected native defaults inherit the plugin's cooldown. Check
+explicit overrides separately. For a literal `graalImage.set` digest use
+the corresponding release tag above, matching the Java and Oracle Linux
+lines. The scanner compares the public OCI manifest with the pin. A new
+digest requires an exact GitHub Packages timestamp via authenticated `gh`
+with `read:packages`. Missing evidence defers it; build time doesn't qualify.
+
+### Applying a helper update
+
+1. Check the eligible tag and manifest digest in `plan.json`. For a known
+   Testcontainers property, `helperOverrides` gives the key and **tag-only**
+   value. For example, use `tinyimage.container.image=alpine:3.25.1` or
+   `socat.container.image=alpine/socat:1.8.1.3` in `testcontainers.properties`.
+   Testcontainers can reject a combined tag and digest. Keep the full
+   `name:tag@sha256:…` in `delivery.testcontainers.images`. Investigate
+   conflicting digests before editing. Preserve stronger existing pins;
+   check other selector formats against the library before changing them.
+2. Locate each consuming test runtime. A separate Gradle source set can
+   inherit test dependencies without inheriting test resources. Put the
+   override on the consuming classpath and verify the resolved image with
+   the installed library's image substitution or the running container.
+   Check the property file actually loaded and run the affected tests.
+3. Run `inventory`. Correct any line-specific `selectorReview` findings
+   and verify the helper list against all selection sites. Only then copy
+   the `Refresh Testcontainers helper list` fingerprint to
+   `delivery.testcontainers.selectors`. Run `inventory` and `scan` again.
+   Confirm the review cleared and the intended tags and digests match.
+   During an authorized update do this in the same session. Only escalate
+   actual unsupported sources, not an expected fingerprint change.
+
+Eligible helper and builder changes appear in `agentUpdates`. They aren't
+auto-applied or eligible for alignment groups. `verify` covers only the
+automatic subset. If there is none, or if `run` finds any eligible image
+requiring edits, the runner returns `agent-updates-required` before writing
+any candidate. On an authorized `run`, continue manually with all eligible
+items in this report's `plan.json`, using the same base and cutoff. If the
+base changed or manual edits are out of scope, report the pending work.
+An outstanding `selectorReview` also stops `verify` and `run` before
+resolution, even if there are no eligible upgrades. A preview stays read-only.
+For each eligible image, investigate any change of digest at the same tag,
+confirm the publisher and verify the new identity. For a new tag or pin,
+change the actual selector (for example a classpath `testcontainers.properties`
+override or the builder digest) and tracking entry together. Verify the
+resolved image, run affected tests and rescan. Remove obsolete records.
+Complete the configured gate and authorized delivery for the whole batch.
+For unsupported selectors, `reviewedSources` can still map a path and
+source kind to a reviewed `fingerprint` and nonempty `check`. Matching
+entries appear in `manualSources`; changed declarations require review.
+
 ## Baselines and coverage
 
 - Bun: use a tracked `bun.lock` v1 with SHA-512 public registry rows per independent
@@ -94,11 +211,18 @@ sources. Example `.agents/dependencies.json`:
   and inspect `gradle/verification-metadata.xml` against trusted versions and
   hashes. This command records received bytes; it does not establish trust
   or retroactively verify release dates. Validate the reviewed baseline with
-  a strict build. Never regenerate it to dismiss a verification failure.
+  a strict build, including native packaging. `help` can miss detached
+  configurations. Verify any task-only artifacts against the publisher and
+  add only their exact hashes. Never regenerate the baseline to dismiss
+  a verification failure.
   Keep Gradle's default strict verification enabled on every build.
-- The Gradle adapter recognizes literal Kotlin DSL `id("…") version "…"`,
-  `implementation("g:a:v")`-style pins, `platform`, Micronaut `version`
-  and wrapper updates. It compares the native verification inventory across
+- The Gradle adapter recognizes literal Kotlin DSL `id("…")` and `kotlin("…")`
+  plugins with `version "…"` or `version ("…")`, `implementation("g:a:v")`-style
+  pins, `platform`, ktlint `version.set("…")`, Micronaut `version("…")` and
+  wrapper updates. A root Micronaut `version.set(micronautVersion)` reads
+  `val micronautVersion: String by project` from a literal `micronautVersion=…`
+  in `gradle.properties`. Repeated Maven coordinates in one file must agree
+  and update together. It compares the native verification inventory across
   resolvable configurations, including settings/build plugins, BOM-managed
   modules, test/runtime and compiler dependencies. A resolution listener
   checks new component POMs and plugin classpath JARs before use. Each new
@@ -119,7 +243,21 @@ sources. Example `.agents/dependencies.json`:
 
 For Java and JVM builds using SDKMAN, use one `java=<exact-candidate>-tem` line in
 the root `.sdkmanrc`. Use the approved Java major, not a floating alias.
-Run `sdk env install` when missing, then `sdk env` in each shell. Configure
+In each build shell and after changing the pin, run from the repository root:
+
+```sh
+JAVA_HOME="$(python3 -B .agents/skills/dependency-update/jdk.py)" || exit 1
+export JAVA_HOME PATH="$JAVA_HOME/bin:$PATH"
+java -version
+./gradlew --version  # Gradle projects: check launcher and daemon JVMs
+```
+
+The helper and local runner automatically use `sdk install java` for the
+exact missing candidate. They require SDKMAN at `$SDKMAN_DIR` or
+`$HOME/.sdkman`. Set `SDKMAN_DIR` before isolating HOME. For projects
+without the helper, initialize SDKMAN, run `sdk env install` and `sdk env`
+after reviewing the file. Resolve installation errors before building;
+never substitute another JDK or relax the project's version check. Configure
 the IDE to use that same JDK. For Gradle remove Foojay and competing daemon
 JVM pins. Set these in `gradle.properties`:
 
@@ -132,19 +270,17 @@ org.gradle.java.installations.fromEnv=JAVA_HOME
 Check the running JVM against `.sdkmanrc` (including build when given);
 fail early with `sdk env` instructions on mismatch. Derive Java and Kotlin
 toolchains from that JDK. Preserve intentional lower bytecode targets.
-In GitHub Actions replace separate Java setup, archive and checksum steps
-with the following after checkout and before Gradle:
+On GitHub-hosted Ubuntu x64, use the shared actions after checkout and
+before the build. Replace `COMMIT` and `vX.Y.Z` with the full SHA and tag
+of one verified stable release, and supply the exact Bun release and
+`bun-linux-x64.zip` SHA-256. Omit either step when unused.
 
 ```yaml
-- name: Activate project JDK
-  shell: bash
-  run: |
-    curl -fsSL 'https://get.sdkman.io?ci=true' | bash
-    source "$HOME/.sdkman/bin/sdkman-init.sh"
-    sdk env install
-    sdk env
-    echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
-    echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+      - uses: orange-buffalo/ci-actions/setup-java@COMMIT # vX.Y.Z
+      - uses: orange-buffalo/ci-actions/setup-bun@COMMIT # vX.Y.Z
+        with:
+          bun-version: "VERSION"
+          bun-sha256: "DIGEST"
 ```
 
 Set `delivery.sdkman` to `true` and remove `delivery.java` and the
@@ -155,12 +291,42 @@ release using the SDKMAN broker redirect, without following it. Cool the
 later of release publication and exact JDK asset update. Defer mismatches.
 Group the normalized upstream version with any corresponding JRE image.
 Only `.sdkmanrc` changes for the JDK. The SDKMAN installer itself is a
-separate unpinned download. Local runner builds require the selected JDK
-already installed, including the new candidate for a local post-update gate.
+separate unpinned download. Inventory and scan do not install a JDK.
 
-The unpinned SDKMAN installer is accepted for the exact GitHub Actions
-command above. Inventory records it in `acceptedSources` instead of
-`extensionsNeeded`. Other downloads and checks on the JDK pin are unaffected.
+For legacy inline SDKMAN setup, inventory records the standard installer
+in `acceptedSources`. With the shared action, review the installer inside
+the pinned action. Keep one literal Bun input pair per workflow in the
+order shown. Both inputs update together without an extra download step.
+
+## Major updates and focused local checks
+
+For every major change, read the publisher's release and migration notes
+across skipped majors. Follow each selector into its consumers. Search
+deployment instructions, templates and commented production examples for
+the old version, paths, defaults and the names of copied files. Record
+whether users keep data across restarts, how they back up and migrate it,
+and what a rollback requires. Fix affected examples together or defer the
+upgrade. A dependency update never authorizes changing live data.
+
+The live scan lists `majorReviews` for images with `reviewMajor` and for
+PostgreSQL automatically. `references` are documentation leads, not a complete
+consumer list. PostgreSQL 18+ images use versioned `PGDATA` by default.
+Check `/var/lib/postgresql` mounts, explicit overrides and old data volumes.
+An image change alone cannot upgrade a database.
+
+Choose checks for the affected paths. Preserve mandatory project gates.
+
+| Change | Local evidence before CI |
+| --- | --- |
+| Package or lock | Frozen install, graph diff and focused tests of affected imports |
+| JVM plugin, library or JDK | Strict artifact verification and compile the consuming source set; test changed APIs |
+| CI action or build tool | Validate workflow syntax and affected setup or build command |
+| Database or service image | Validate Compose and run a database-backed test using the local selector, without CI overrides |
+| Container helper or native builder | Verify each runtime selector and exercise the affected proxy, container or build |
+| Browser driver | Run a representative browser test against the selected driver |
+
+Use CI for full suites it covers. Expand local testing for missing CI
+coverage, a concrete failure or a required project check.
 
 ## GitHub-hosted runners
 
@@ -185,19 +351,52 @@ dependencies, preinstalled tools, containers and browser support, then run
 the affected jobs on the target before merging.
 
 Inventory lists literal versioned labels under `runnerLabels` by path and
-line for manual review, outside the automatic package updates. It flags
+line. Live scans report `runnerLifecycle` for each distinct label. `listed`
+means the label appears in the available images table with no detected
+warning. This is a title-based screen, not a guarantee of future support.
+For `review`, inspect the listed announcement numbers in `actions/runner-images`.
+Check `unlisted` and `unknown` manually using the commands above; missing
+evidence does not authorize a label change. Inventory flags
 floating and unrecognized selectors for inspection. Review matrix values
 and reusable workflows directly; the scanner does not evaluate workflow YAML.
 
 ## Actions, Linux x64 tools and Docker Hub
 
-Add `delivery` to the policy, e.g.:
+### Adopt existing sources
+
+1. Match inventory locations to workflow and composite `uses:` lines, job
+   containers and services, Dockerfile stages, Compose, Jib and test fixtures.
+   Merge the keys below into `delivery`, preserving existing adapters and
+   groups. Include every workflow path and public action repository, even
+   when several steps use the same action. For `owner/repo/subpath`, list
+   `owner/repo`. Review setup actions against the supported tool syntax below.
+2. For a moving ref like `actions/checkout@v7`, use authenticated `gh api
+   repos/actions/checkout/git/ref/tags/v7` and the exact release tag to
+   establish the same commit, following annotated tags. Check release dates
+   and mutable tag observations below. Once verified, replace the alias with
+   `actions/checkout@<full commit> # vX.Y.Z`. Never guess a patch version.
+3. For `postgres:17`, inspect the Docker Hub `library/postgres` tag metadata
+   to match the manifest digest, variant and exact numeric tag. Check the
+   exact tag's push time. Once verified, use `postgres:17.X@sha256:<digest>`.
+   List each file containing that selector in `images` (including workflow
+   YAML). Identical pins and options across files update together. Keep
+   `reviewMajor:true` for data migrations.
+4. If identity, age or compatibility is unclear, leave that source for manual
+   review. Keep unsupported files out of the adapter until migrated. Track
+   dynamic references, private registries and computed downloads explicitly.
+   Run `inventory` again and compare `inventory.json` IDs **and paths** with
+   the real inputs. Run `scan` for approved public sources and inspect
+   `plan.json` for `action:` and `image:` IDs. Verify the candidate and
+   relevant CI jobs before claiming full integration.
+
+Example policy fragment:
 
 ```json
 {
   "delivery": {
     "workflows": [".github/workflows/build.yml"],
-    "actions": ["actions/checkout", "oven-sh/setup-bun"],
+    "actions": ["actions/checkout", "orange-buffalo/ci-actions"],
+    "firstPartyActions": {"orange-buffalo/ci-actions": 4532247},
     "sdkman": true,
     "images": [
       {"path":"Dockerfile", "name":"oven/bun"},
@@ -205,19 +404,29 @@ Add `delivery` to the policy, e.g.:
       {"path":"compose.yml", "name":"postgres", "suffix":"-alpine", "reviewMajor":true}
     ]
   },
-  "groups": [["tool:bun", "image:oven/bun"], ["tool:java", "image:eclipse-temurin-jre"]]
+  "groups": [
+    ["action:orange-buffalo/ci-actions/setup-java", "action:orange-buffalo/ci-actions/setup-bun"],
+    ["tool:bun", "image:oven/bun"], ["tool:java", "image:eclipse-temurin-jre"]
+  ]
 }
 ```
 
 - List every workflow and allowlist the public `owner/repo` of every `uses:`
   (subpaths supported). Exact `@vX.Y.Z` or `@<40 hex> # vX.Y.Z` only. The
-  highest stable numeric GitHub release must cool. Resolve annotated tags
-  to commits. For non-immutable releases, **also** require the same tag/SHA
+  highest stable numeric third-party GitHub release must cool. Resolve annotated tags
+  to commits. For mutable third-party releases, **also** require the same tag/SHA
   observed across a full cooldown. Keep `action-refs.json` between runs.
   This catches observed moves, not moves between scans. A pinned SHA that
   changes at the same version requires investigation. Eligible updates and
   tag conversions always write the full SHA. GitHub API quota failures block.
-- Bun and legacy non-SDKMAN Java archive steps assume hosted x64 Ubuntu
+- Use `firstPartyActions` only for repositories the project publisher owns.
+  Map the exact repository to its numeric GitHub owner ID. Confirm ownership
+  with authenticated `gh api repos/OWNER/REPO` before adding an entry. Omit
+  this setting for third-party repositories. The runner verifies the canonical
+  name, owner and non-fork status before skipping both age checks. Keep the
+  two action IDs grouped when using both. Bun and Temurin still have their
+  own release, checksum or broker, and age checks.
+- Legacy Bun and non-SDKMAN Java archive steps assume hosted x64 Ubuntu
   with AVX2, six-space `- uses:` lines,
   double-quoted `bun-version` and `java-version`, `distribution: temurin` or
   the runner's `jdkfile` block. Take the latest stable Temurin patch/build
@@ -233,14 +442,26 @@ Add `delivery` to the policy, e.g.:
   PostgreSQL), or Temurin's `_build` format. For Testcontainers PostgreSQL
   set `digestOnly:true` and keep a `// PostgreSQL 18.7-bookworm;` marker.
   For Bun and Temurin require the matching tool release tag, otherwise
-  enumerate Docker Hub tag pages. Use the exact manifest digest and
+  query the public Docker Registry v2 tag list with an anonymous pull token.
+  An incomplete list blocks selection. Check Docker Hub's exact manifest digest and
   `tag_last_pushed`, including same-tag rebuilds. `reviewMajor:true` flags
   untested migrations without falling back. Group related runtime/tool pins.
+- When tests inject a locally built image into Compose, trace its producer
+  first. For a literal `image: ${APP_IMAGE}`, set `delivery.composeBuildOutputs`
+  to `{"test/compose.yml":"APP_IMAGE"}` with the exact path and variable.
+  This records a local output under `acceptedSources`. Other variables,
+  defaults and external images still need review.
 - Review new workflows, nested actions, Dockerfile stages, image platforms,
   installer behavior, runner OS and build-time downloads separately. These
   checks cover configured direct pins, not the internals of actions or images.
 
 ## Operation
+
+Before a GitHub `run` or `resume`, verify the sibling `privacy-review/scan.py`
+or set `DEPENDENCY_PRIVACY_SCANNER` to an absolute path to a trusted compatible
+Python scanner. Before each push the runner checks the branch, exact PR title
+and body, and outgoing commits. A missing scanner, finding or incomplete
+check stops publication. Review the candidate locally before continuing.
 
 The runner is self-contained. `verify` and `run` require a committed runner
 and policy matching the target revision. Check `status` before starting:
@@ -294,8 +515,9 @@ Report `notice` even on success and identify gaps for review:
   Unsupported configured pins, detected registry overrides and unreadable
   inputs block live planning. Other hints are advisory; a green merge covers
   only the configured updates.
-- `unknownSources` lists pins with missing or ambiguous evidence. Check
-  `plan.json` for transient lookup failures before planning an extension.
+- `unknownSources` lists deferred pins with missing or ambiguous evidence.
+  Check `plan.json` for transient lookup failures. These alone don't trigger
+  `complete-coverage`. Report them even if no follow-up is requested.
 - Discovery uses filename and text patterns, not full build execution. It
   cannot reliably discover arbitrary programs, generated pins or downloads
   internal to third-party tools. Report additional gaps found manually.

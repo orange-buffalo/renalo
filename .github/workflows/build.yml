@@ -15,28 +15,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Download and verify Bun
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          bun_zip="$RUNNER_TEMP/bun-linux-x64.zip"
-          gh release download 'bun-v1.5.0' --repo github.com/oven-sh/bun \
-            --pattern 'bun-linux-x64.zip' --output "$bun_zip"
-          printf '%s  %s\n' 'a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e' "$bun_zip" | sha256sum --check
-          unzip -q "$bun_zip" -d "$RUNNER_TEMP"
-          install -Dm755 "$RUNNER_TEMP/bun-linux-x64/bun" "$HOME/.bun/bin/bun"
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: orange-buffalo/ci-actions/setup-bun@955b1c0021c4c30989cc979927a3263ebb0a595a # v1.0.0
         with:
           bun-version: "1.5.0"
-      - name: Activate project JDK
-        shell: bash
-        run: |
-          curl -fsSL 'https://get.sdkman.io?ci=true' | bash
-          source "$HOME/.sdkman/bin/sdkman-init.sh"
-          sdk env install
-          sdk env
-          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
-          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+          bun-sha256: "a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e"
+      - uses: orange-buffalo/ci-actions/setup-java@955b1c0021c4c30989cc979927a3263ebb0a595a # v1.0.0
       - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - name: Install documentation dependencies
         working-directory: docs/user

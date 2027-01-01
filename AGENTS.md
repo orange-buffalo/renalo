@@ -12,6 +12,10 @@ Treat a one-off exception as task-specific unless the user makes it durable.
   and design. Skip questions the brief or repo already answers.
 - Record the starting revision and dirty paths. Preserve unrelated changes.
   Run relevant checks and inspect the complete scoped diff.
+- For manual web launchers on a trusted network, default `DEV_HOST` to
+  `0.0.0.0` and use it for both the port check and the listener. Verify
+  access from a non-loopback address through any configured proxy. Keep
+  automated test listeners on loopback.
 - Use `product-writing` when writing or reviewing user-facing text, including
   interface labels, messages, command help and documentation. Check the words
   against what actually happens and what the reader can safely do next.
@@ -30,8 +34,9 @@ Treat a one-off exception as task-specific unless the user makes it durable.
 
 - Never store user feedback verbatim or nearly verbatim. Assess correctness, intent, scope and durability first. Record only a reformulated, testable rule where it applies, including in AGENTS.md. Omit personal details and temporary instructions.
 
-- Use `dependency-update` before adding or updating packages or refreshing locks. After initial bootstrap select only the highest stable direct version and defer if younger than 72 hours. Verify all newly resolved transitives too.
+- Use `dependency-update` before adding or updating packages or refreshing locks. Select the highest stable direct version. After bootstrap defer third-party releases younger than 72 hours. Verify first-party ownership and all new transitives.
 - At task start use `self-adjust`: match the local learning log and shared lessons to the planned work. Apply relevant checks before coding.
+- Use `privacy-review` before committing, pushing, opening or editing a PR and publishing artifacts. Check staged content, outgoing history and publication text. Resolve blockers and review ambiguous findings without quoting sensitive data.
 - For behavior changes and test reviews use `coverage-review` before implementation and before handoff. Include the risk map, coverage delta and unverified outcomes in Standards and Spec review inputs. Require specific regression evidence, not a passing count.
 - On confirmed findings, corrections or repeated friction use `self-learning` and `self-adjust` to fix the cause, verify prevention and identify portable lessons. Revisit findings after review. Keep private evidence local.
 <!-- /bootstrap:quality -->
@@ -40,7 +45,7 @@ Treat a one-off exception as task-specific unless the user makes it durable.
 
 - Java package root is `io.orangebuffalo.renalo`.
 - Gradle group is `io.orange-buffalo`.
-- Use the Temurin 25 candidate pinned in `.sdkmanrc`. Run `sdk env install` if missing, then `sdk env` from the repository root before using Gradle. Keep the Jib runtime image aligned with that JDK.
+- Use the Temurin 25 candidate pinned in `.sdkmanrc`. Before running Gradle, set `JAVA_HOME` and `PATH` with `.agents/skills/dependency-update/jdk.py` as shown in its `SETUP.md`. Keep the Jib runtime image aligned with that JDK.
 - Do not run the full test suite by default. Verify changes with the smallest relevant Gradle `test` selection.
 - Keep this `AGENTS.md` file up to date while working. Add durable, cross-task knowledge such as general approach, architecture decisions, shared UI patterns, testing conventions, and recurring implementation rules. Do not store task-specific notes, temporary findings, or one-off context here.
 
@@ -48,7 +53,7 @@ Treat a one-off exception as task-specific unless the user makes it durable.
 
 - Dependency maintenance requires authenticated `gh` for all GitHub access, including release metadata, downloads and Git credentials. Never fall back to anonymous GitHub requests.
 - Pin GitHub-hosted CI to a versioned Ubuntu x64 label. Review OS migrations separately and verify Playwright, Docker and Testcontainers on the target runner.
-- Use `dependency-update` for dependency changes. Keep project-specific pins, Actions, toolchains and images in `.agents/dependencies.json`. Keep Java on 25 and review PostgreSQL major migrations in the installation guide manually. Use the highest stable release only after 72 hours, with no fallback. Keep Gradle strict verification metadata in sync with the verified graph.
+- Use `dependency-update` for dependency changes. Keep project-specific pins, Actions, toolchains and images in `.agents/dependencies.json`. Keep Java on 25 and review PostgreSQL major migrations in the installation guide manually. Pin both `ci-actions` steps to the same release commit. Verified first-party releases can be used immediately. Keep Gradle strict verification metadata in sync with the verified graph.
 - The required PR check is `Build/build` on the exact candidate commit. Targeted local checks do not replace it.
 - Follow Conventional Commits, for example `feat: add user management table` or `fix: correct auth bootstrap loading state`. The `renalo-release` skill describes tag, changelog and release verification requirements.
 - Project versioning is driven by `com.github.jmongard.git-semver-plugin` with release tags formatted as `v%s`; release workflows should use `./gradlew releaseVersion` and `./gradlew -q printVersion`, not manual `version = ...` edits in `build.gradle.kts`.
