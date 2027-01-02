@@ -13,6 +13,7 @@ from registry import npm, numeric, request, require, timestamp, utc
 KINDS = {"action", "tool", "image"}
 HUB = "https://hub.docker.com/v2/repositories"
 SEMVER = r"\d+\.\d+\.\d+"
+TRIPLE = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
 UBUNTU = r"\d{2}\.(?:04|10)"
 JDK = r"\d+\.\d+\.\d+(?:\.\d+)?\+\d+"
 SDK = r"\d+(?:\.\d+){0,3}(?:\+\d+)?-tem"
@@ -162,6 +163,23 @@ def workflow(path, text, config):
 
 def image(path, text, spec):
     name, suffix = spec["name"], spec.get("suffix", "")
+    options = {}
+    if "fixedTag" in spec:
+        require(name == "debian" and spec["fixedTag"] == "bookworm-slim"
+                and "platforms" in spec and spec.keys() <= {"name", "path", "fixedTag", "platforms"},
+                "unsupported fixed image tag")
+        options["fixedTag"] = spec["fixedTag"]
+    if "platforms" in spec:
+        targets = spec["platforms"]
+        require(name != GRAAL and isinstance(targets, list) and targets
+                and set(targets) <= {"linux/amd64", "linux/arm64"} and len(set(targets)) == len(targets),
+                "invalid Docker Hub platforms")
+        options["platforms"] = sorted(targets)
+    if "versionLine" in spec:
+        require(name not in (GRAAL, "ubuntu", "postgres", "oven/bun", "eclipse-temurin", "alpine/socat")
+                and re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", spec["versionLine"]),
+                "invalid image release line")
+        options["versionLine"] = spec["versionLine"]
     if name == GRAAL:
         tag = re.fullmatch(GRAAL_TAG, spec["tag"])
         require(tag and tag[1] in (None, tag[2].split(".")[0]), "invalid GraalVM release line")
@@ -175,20 +193,33 @@ def image(path, text, spec):
                "eclipse-temurin": JDK.replace(r"\+", "_")}.get(name, SEMVER)
     prefix = r"(?<![\w./-])" + re.escape(name)
     label = name + suffix
-    if spec.get("digestOnly"):
+    if "fixedTag" in options:
+        ref = single(rf"""{prefix}[:@][^\s'"]*""", text, label)[0]
+        match = re.fullmatch(rf"{name}:({re.escape(options['fixedTag'])})@({DIGEST})", ref)
+        require(match, "expected a literal fixed Debian tag and digest")
+        tag, digest = match.groups()
+    elif spec.get("digestOnly"):
         require(name == "postgres", "unsupported digest-only format")
         tag = single(rf"// PostgreSQL ({pattern}){re.escape(suffix)};", text, label)[1]
         digest = single(rf"{prefix}@({DIGEST})\b", text, label)[1]
     else:
         tag, digest = single(rf"{prefix}:({pattern}){re.escape(suffix)}@({DIGEST})\b",
                              text, label).groups()
-    return dict(id="image:" + label, kind="image", name=name, suffix=suffix,
+    if "versionLine" in options:
+        require(tag.rsplit(".", 1)[0] == options["versionLine"], "installed image outside release line")
+    return dict(id="image:" + label, kind="image", name=name, suffix=suffix, **options,
                 current=tag.replace("_", "+"), pinned=digest, paths=[path],
                 digestOnly=spec.get("digestOnly", False),
                 reviewMajor=name in ("postgres", "ubuntu") or spec.get("reviewMajor", False))
 
 
-def scan(root, config):
+def bun_manager(manifest):
+    value = manifest.get("packageManager")
+    if isinstance(value, str) and re.fullmatch("bun@" + TRIPLE, value):
+        return value[4:]
+
+
+def scan(root, config, manifests=()):
     def read(path):
         source = root / path
         require(source.resolve() == source and source.is_relative_to(root) and ".." not in source.parts,
@@ -213,6 +244,16 @@ def scan(root, config):
     require(isinstance(owners, dict) and owners.keys() <= repos, "unknown first-party action")
     shared = [i for i in found.values() if i.get("repo") == CI_ACTIONS]
     require(len({(i["current"], i["pinned"]) for i in shared}) <= 1, "inconsistent shared setup release")
+    for path in manifests:
+        current = bun_manager(json.loads(read(path)))
+        if not current:
+            continue
+        item = found.setdefault("tool:bun", dict(
+            id="tool:bun", kind="tool", name="bun", current=current, paths=[], manifestOnly=True))
+        require(item["current"] == current and path not in item["paths"],
+                f"inconsistent or duplicate Bun pin at {path}")
+        item.setdefault("manifests", []).append(path)
+        item["paths"].append(path)
     yield from found.values()
     images = {}
     for spec in config.get("images", []):
@@ -386,14 +427,15 @@ def graal(item):
     return result
 
 
-def hub_latest(repo, name, suffix):
+def hub_latest(repo, name, suffix, line=None):
     # The Hub search API caps anonymous offsets at 1000. Request the entire
     # public tag list from Registry v2 and fail closed on a paginated reply.
     data = registry_json("registry-1.docker.io", f"/v2/{repo}/tags/list", pull_headers(repo))
     require(data["name"] == repo and isinstance(data["tags"], list), "unexpected Docker tag inventory")
     pattern = {"postgres": r"\d+\.\d+", "alpine/socat": HELPERS["alpine/socat"]}.get(name, SEMVER)
     versions = [match[1] for tag in data["tags"]
-                if (match := re.fullmatch(f"({pattern})" + re.escape(suffix), tag))]
+                if (match := re.fullmatch(f"({pattern})" + re.escape(suffix), tag))
+                and (line is None or match[1].rsplit(".", 1)[0] == line)]
     require(versions, "no stable image tag")
     return max(versions, key=version)
 
@@ -418,32 +460,53 @@ def docker(item):
         return graal(item)
     name, suffix = item["name"], item["suffix"]
     repo = name if "/" in name else "library/" + name
-    if name == "oven/bun":
+    if "fixedTag" in item:
+        latest = item["fixedTag"]
+    elif name == "oven/bun":
         latest = tool("bun")["latest"]
     elif name == "ubuntu":
         latest = ubuntu_release(item["current"])
     elif name == "eclipse-temurin":
         latest = tool("java", item["current"].split(".")[0], archive_pin=False)["latest"]
     else:
-        latest = hub_latest(repo, name, suffix)
+        latest = hub_latest(repo, name, suffix, item.get("versionLine"))
     tag = latest.replace("+", "_") + suffix
-    result = dict(latest=latest, **hub_tag(repo, tag))
+    result = dict(latest=latest, **hub_tag(repo, tag, item.get("platforms", ())))
+    if "platforms" in item and latest != item["current"]:
+        installed = hub_tag(repo, item["current"].replace("+", "_") + suffix, item["platforms"])
+        require(installed["identity"] == item["pinned"], "installed platform index changed")
+        result["installedTag"] = installed
     if item.get("helper"):
         result["installedTag"] = (dict(result) if latest == item["current"]
                                   else hub_tag(repo, item["current"]))
     return result
 
 
-def hub_tag(repo, tag):
+def hub_tag(repo, tag, platforms=()):
     url = f"{HUB}/{repo}/tags/{tag}"
     row = json.loads(request(url))
-    if row.get("name") == tag and not row.get("digest"):
+    require(isinstance(row, dict) and row.get("name") == tag, "unexpected Docker Hub tag")
+    if not platforms and not row.get("digest"):
         # Older Docker Hub entries expose only per-platform digests.
         row["digest"] = registry_json("registry-1.docker.io", f"/v2/{repo}/manifests/{tag}",
                                       dict(pull_headers(repo), Accept=MANIFESTS), manifest=True)
-    require(row["name"] == tag and re.fullmatch(DIGEST, row["digest"]), f"invalid digest {tag}")
-    return dict(identity=row["digest"], source=url,
-                published=utc(timestamp(row["tag_last_pushed"])))
+    require(re.fullmatch(DIGEST, row["digest"]), f"invalid digest {tag}")
+    pushed = timestamp(row["tag_last_pushed"])
+    result = dict(identity=row["digest"], source=url)
+    for target in platforms:
+        os_name, arch = target.split("/")
+        require(isinstance(row["images"], list) and all(isinstance(i, dict) for i in row["images"]),
+                "missing platform inventory")
+        matches = [i for i in row["images"] if i.get("os") == os_name and i.get("architecture") == arch]
+        require(len(matches) == 1, "missing or ambiguous platform " + target)
+        image = matches[0]
+        variants = (None, "", "v8") if arch == "arm64" else (None, "")
+        require(image.get("variant") in variants and image.get("status", "active") == "active"
+                and re.fullmatch(DIGEST, image["digest"]), "unsupported platform image")
+        date = timestamp(image["last_pushed"])
+        pushed = max(pushed, date)
+        result.setdefault("platformEvidence", {})[target] = dict(digest=image["digest"], published=utc(date))
+    return dict(result, published=utc(pushed))
 
 
 def discover(item):
@@ -515,6 +578,9 @@ def change(text, item):
         text = text[:step.start(1)] + new + text[step.end(1):step.start(2)] + target[7:] + text[step.end(2):]
     elif item["kind"] == "image":
         suffix = item["suffix"]
+        if "fixedTag" in item:
+            require(old == new == item["fixedTag"] and re.fullmatch(DIGEST, target),
+                    "expected a digest-only refresh of the fixed image tag")
         if item["digestOnly"]:
             replace(f"// PostgreSQL {old}{suffix};", f"// PostgreSQL {new}{suffix};")
             replace(name + "@" + pin, name + "@" + target)
@@ -538,6 +604,19 @@ def change(text, item):
     return text
 
 
+def change_manager(text, item):
+    data = json.loads(text)
+    require(bun_manager(data) == item["current"], "stale Bun packageManager")
+    require(re.fullmatch(TRIPLE, item["latest"]) and re.fullmatch(DIGEST, item["identity"]),
+            "invalid Bun release")
+    match = single(r'"packageManager"\s*:\s*"bun@(' + re.escape(item["current"]) + ')"',
+                   text, "Bun packageManager")
+    result = text[:match.start(1)] + item["latest"] + text[match.end(1):]
+    data["packageManager"] = "bun@" + item["latest"]
+    require(json.loads(result) == data, "ambiguous Bun packageManager edit")
+    return result
+
+
 def apply(root, items, config, cutoff):
     files = set()
     for item in items:
@@ -546,11 +625,14 @@ def apply(root, items, config, cutoff):
                 "unverified delivery pin")
         for path in item["paths"]:
             file = root / path
-            file.write_text(change(file.read_text(), item))
+            edit = change_manager if path in item.get("manifests", ()) else change
+            file.write_text(edit(file.read_text(), item))
             files.add(path)
-    actual = {row["id"]: row for row in scan(root, config)}
+    manifests = [path for item in items for path in item.get("manifests", ())]
+    actual = {row["id"]: row for row in scan(root, config, manifests)}
     for item in items:
         row = actual[item["id"]]
+        require(row.get("manifests") == item.get("manifests"), "Bun packageManager did not round-trip")
         require(row["current"] == item["latest"] and row.get("pinned", item["identity"]) == item["identity"],
                 "delivery pin did not round-trip")
     return files

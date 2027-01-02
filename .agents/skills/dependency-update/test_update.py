@@ -1,16 +1,20 @@
 """Offline behavioral checks. All Git writes go to disposable repositories."""
+import base64
 from contextlib import chdir, redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import bun
+import electron
 import gh_client
 import github
 import gradle
@@ -24,6 +28,132 @@ import update
 
 
 class Gates(unittest.TestCase):
+    def test_bun_resolution_rejects_new_or_changed_transitive_electron(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for key in ("electron", "example/electron"):
+            (root / "package.json").write_text('{"dependencies":{"example":"1.0.0"}}')
+            packages = {"example": ["example@1.0.0", "", {}, "sha512-old"]}
+            if "/" in key:
+                packages[key] = ["electron@1.0.0", "", {}, "sha512-old-runtime"]
+            lock = dict(lockfileVersion=2, workspaces={"": {}}, packages=packages)
+            (root / "bun.lock").write_text(json.dumps(lock))
+            item, = bun.scan(root, ".")
+
+            def install(*args):
+                packages["example"][0] = "example@1.1.0"
+                packages[key] = ["electron@2.0.0", "", {}, "sha512-new-runtime"]
+                (root / "bun.lock").write_text(json.dumps(lock))
+
+            with self.subTest(key=key), patch.object(bun, "npm_evidence", return_value=dict(published=registry.utc(1))):
+                with self.assertRaisesRegex(ValueError, "unverified Electron"):
+                    bun.apply(root, [dict(item, latest="1.1.0")], 10, install)
+
+    def test_bun_manager_resolves_alongside_packages_and_ci(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / "docs").mkdir()
+        manifest = dict(packageManager="bun@1.4.4", dependencies={"example": "1.0.0"})
+        (root / "package.json").write_text(json.dumps(manifest))
+        other = root / "docs/package.json"
+        other.write_text('{"packageManager":"bun@1.4.4", "description":"bun@1.4.4"}\n')
+        lock = dict(lockfileVersion=2, workspaces={"": {}}, packages={})
+        (root / "docs/bun.lock").write_text(json.dumps(lock))
+        lock["packages"]["example"] = ["example@1.0.0", "", {}, "sha512-old"]
+        (root / "bun.lock").write_text(json.dumps(lock))
+        ci = root / "ci.yml"
+        ci.write_text(f"      - uses: {pins.SHARED_BUN}@{'a' * 40} # v1.0.0\n"
+                      '        with:\n          bun-version: "1.4.4"\n'
+                      f'          bun-sha256: "{"b" * 64}"\n')
+        config = dict(actions=[pins.CI_ACTIONS], workflows=[ci.name])
+        policy = dict(bun=[".", "docs"], delivery=config)
+        for args in [("init", "-q"), ("add", "."), ("-c", "user.name=Smoke", "-c",
+                     "user.email=smoke@example.org", "commit", "-qm", "baseline")]:
+            update.git(*args, cwd=root)
+        with patch.object(update, "event"):
+            rows = {i["id"]: i for i in update.plan_local(root, policy, {})}
+            manager = rows["tool:bun"]
+            self.assertEqual(set(manager["paths"]), {"package.json", "docs/package.json", ci.name})
+            manager.update(latest="1.5.0", identity="sha256:" + "c" * 64,
+                           published=registry.utc(10), status="ready")
+            package = dict(rows["bun:.:example"], latest="1.1.0")
+
+            def install(args, folder, env):
+                lock["packages"]["example"] = ["example@1.1.0", "", {}, "sha512-new"]
+                (folder / "bun.lock").write_text(json.dumps(lock))
+
+            with patch.object(bun, "npm_evidence", return_value=dict(published=registry.utc(10))):
+                files = update.resolve(root, [package, manager], policy, 10, root / ".git", install)
+            self.assertEqual(files, {"bun.lock", *manager["paths"]})
+            self.assertEqual(json.loads((root / "package.json").read_text()),
+                             dict(packageManager="bun@1.5.0", dependencies={"example": "1.1.0"}))
+            self.assertEqual(other.read_text(), '{"packageManager":"bun@1.5.0", "description":"bun@1.4.4"}\n')
+            self.assertIn("c" * 64, ci.read_text())
+            with self.assertRaisesRegex(ValueError, "stale"):
+                pins.change_manager(other.read_text(), manager)
+            other.write_text('{"packageManager":"bun@1.4.4"}')
+            with self.assertRaisesRegex(ValueError, "inconsistent"):
+                update.plan_local(root, policy, {})
+            with self.assertRaisesRegex(ValueError, "invalid Bun"):
+                pins.change_manager(other.read_text(), dict(manager, identity=""))
+
+    def test_electron_archive_evidence_and_cache(self):
+        cache = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        targets = ["linux-x64", "linux-arm64"]
+        files = {f"electron-v2.0.0-{t}.zip": t.encode() for t in targets}
+        names = list(files)
+        checksums = {n: hashlib.sha256(data).hexdigest() for n, data in files.items()}
+        files["SHASUMS256.txt"] = "".join(f"{v} *{n}\n" for n, v in checksums.items()).encode()
+        bundle = io.BytesIO()
+        with tarfile.open(fileobj=bundle, mode="w:gz") as package:
+            entry = tarfile.TarInfo("package/checksums.json")
+            body = json.dumps(checksums).encode()
+            entry.size = len(body)
+            package.addfile(entry, io.BytesIO(body))
+        integrity = "sha512-" + base64.b64encode(hashlib.sha512(bundle.getvalue()).digest()).decode()
+        assets = [dict(name=n, state="uploaded", digest="sha256:" + hashlib.sha256(data).hexdigest())
+                  for n, data in files.items()]
+        release = dict(id=7, tag_name="v2.0.0", draft=False, prerelease=False)
+
+        def download(repo, tag, name, path):
+            self.assertEqual((repo, tag), ("electron/electron", "v2.0.0"))
+            path.write_bytes(files[name])
+
+        def check():
+            return electron.archives("2.0.0", targets, integrity, cache)
+
+        with patch.object(registry, "request", return_value=bundle.getvalue()) as npm, \
+                patch.object(gh_client, "api", side_effect=lambda _: json.dumps(release)), \
+                patch.object(pins, "pages", return_value=assets), \
+                patch.object(gh_client, "download", side_effect=download) as get:
+            evidence = check()
+            self.assertEqual(set(evidence), set(files))
+            self.assertEqual(check(), evidence)
+            self.assertEqual(get.call_count, 4)  # ZIPs once; checksum list twice.
+            cached = cache / checksums[names[1]]
+            cached.write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                check()
+            cached.unlink()
+            files[names[1]] = b"bad download"
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                check()
+            self.assertFalse(cached.exists())
+            for bad in [assets[:-1], assets + assets[:1], [dict(assets[0], digest=None), *assets[1:]]]:
+                with patch.object(pins, "pages", return_value=bad), self.assertRaises(ValueError):
+                    check()
+            # Even a consistent replacement of the ZIP and release sums must match npm.
+            new = hashlib.sha256(files[names[1]]).hexdigest()
+            files["SHASUMS256.txt"] = files["SHASUMS256.txt"].replace(checksums[names[1]].encode(), new.encode())
+            for asset in assets:
+                asset["digest"] = "sha256:" + hashlib.sha256(files[asset["name"]]).hexdigest()
+            with self.assertRaisesRegex(ValueError, "sources disagree"):
+                check()
+            npm.return_value = b"wrong package"
+            with self.assertRaisesRegex(ValueError, "integrity mismatch"):
+                check()
+            release["prerelease"] = True
+            with self.assertRaisesRegex(ValueError, "unconfirmed"):
+                check()
+
     def test_bun_text_lock_versions_preserve_integrity_and_reject_other_sources(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "package.json").write_text('{"dependencies":{"sample":"^1.0.0"}}')
@@ -46,6 +176,55 @@ class Gates(unittest.TestCase):
             lock.write_text(json.dumps(data | extra))
             with self.assertRaises(ValueError):
                 bun.lock(root)
+
+    def test_debian_fixed_tag_tracks_only_verified_digest_rebuilds(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        path = root / "Dockerfile"
+        old, new = ["sha256:" + c * 64 for c in "ab"]
+        text = f"FROM debian:bookworm-slim@{old} AS runtime\n"
+        path.write_text(text)
+        spec = dict(name="debian", path="Dockerfile", fixedTag="bookworm-slim",
+                    platforms=["linux/amd64", "linux/arm64"])
+        config = dict(images=[spec])
+        item, = pins.scan(root, config)
+        self.assertEqual(item["current"], "bookworm-slim")
+        row = dict(name="bookworm-slim", digest=new, tag_last_pushed=registry.utc(1),
+                   images=[dict(os="linux", architecture=arch, digest=new, last_pushed=registry.utc(t))
+                           for arch, t in (("amd64", 3), ("arm64", 10))])
+        with patch.object(pins, "request", side_effect=lambda url: json.dumps(row)) as request:
+            ready = registry.decide(item.copy(), 10, {})
+            request.assert_called_once_with(pins.HUB + "/library/debian/tags/bookworm-slim")
+            self.assertEqual(ready["status"], "ready")
+            self.assertEqual(registry.decide(item.copy(), 9, {})["status"], "cooling")
+            self.assertEqual(registry.decide(dict(item, pinned=new), 10, {})["status"], "current")
+            self.assertEqual(registry.decide(dict(item, pinned=new), 9, {})["status"], "audit")
+            row["tag_last_pushed"] = registry.utc(11)
+            self.assertEqual(registry.decide(item.copy(), 10, {})["status"], "cooling")
+            row["tag_last_pushed"] = registry.utc(1)
+            row["images"].append(row["images"][0])
+            self.assertEqual(registry.decide(item.copy(), 10, {})["status"], "unknown")
+            row["images"].pop()
+            row["images"].pop()
+            self.assertEqual(registry.decide(item.copy(), 10, {})["status"], "unknown")
+        with self.assertRaises(ValueError):
+            pins.apply(root, [ready], config, 9)
+        with self.assertRaises(ValueError):
+            pins.apply(root, [dict(ready, latest="trixie-slim")], config, 10)
+        self.assertEqual(path.read_text(), text)
+        pins.apply(root, [ready], config, 10)
+        self.assertEqual(path.read_text(), text.replace(old, new))
+        for opt in [dict(name="other"), dict(fixedTag="latest"), dict(suffix="-slim"),
+                    dict(versionLine="12.0"), dict(platforms=[])]:
+            with self.assertRaises(ValueError):
+                pins.image(path.name, text.replace("debian:bookworm-slim",
+                           opt.get("name", "debian") + ":" + opt.get("fixedTag", "bookworm-slim")), spec | opt)
+        for key in ("fixedTag", "platforms"):
+            with self.assertRaises(ValueError):
+                pins.image(path.name, text, {k: v for k, v in spec.items() if k != key})
+        for invalid in [text.replace("bookworm", "trixie"), text.replace("@" + old, ""),
+                        text.replace(old, old + "-extra"), text + text, text + text.replace("bookworm", "trixie")]:
+            with self.assertRaises(ValueError):
+                pins.image(path.name, invalid, spec)
 
     def test_ubuntu_pins_follow_released_lts_not_development_registry_tags(self):
         digest = "sha256:" + "a" * 64
@@ -110,6 +289,327 @@ ktlint {
         props.write_text("micronautVersion=4.1.0\nmicronautVersion = 4.2.0\n")
         with self.assertRaises(ValueError):
             list(gradle.scan(root, config))
+
+    def test_android_pins_and_jacoco_round_trip(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        build = root / "build.gradle.kts"
+        config = dict(files=[build.name])
+        text = '''jacoco { toolVersion = "0.8.14" }
+implementation("androidx.example:provider:1.0.0-beta01")
+implementation("com.google.guava:guava:33.5.0-android")
+testImplementation("org.json:json:20250517")
+'''
+        build.write_text(text)
+        items = list(gradle.scan(root, config))
+        self.assertEqual({i["name"] for i in items}, {"org.jacoco:org.jacoco.agent",
+                         "androidx.example:provider", "com.google.guava:guava", "org.json:json"})
+        report = {}
+        sources.inspect(root, {build.name}, {"gradle": config}, report)
+        self.assertFalse(report.get("extensionsNeeded"))
+        changes = {"0.8.14": "0.8.16", "1.0.0-beta01": "1.0.0",
+                   "33.5.0-android": "33.8.0-android", "20250517": "20261213"}
+        gradle.edit_pins(root, [dict(i, latest=changes[i["current"]]) for i in items])
+        for old, new in changes.items():
+            text = text.replace(old, new)
+        self.assertEqual(build.read_text(), text)
+        build.write_text('jacoco.toolVersion = "0.8.14"\n')
+        direct, = gradle.scan(root, config)
+        self.assertEqual(direct["name"], "org.jacoco:org.jacoco.agent")
+        gradle.edit_pins(root, [dict(direct, latest="0.8.16")])
+        self.assertEqual(build.read_text(), 'jacoco.toolVersion = "0.8.16"\n')
+        for bad in ['jacoco { toolVersion = project.version }', 'jacoco { toolVersion = "0.8.1" + suffix }',
+                    'jacoco.toolVersion = project.version', 'jacoco.toolVersion = "0.8.1" + suffix',
+                    'jacoco { toolVersion = "0.8.1"; toolVersion = "0.8.2" }',
+                    'implementation("org.example:lib:1.0.0-beta01")',
+                    'implementation("other:lib:20250517")', 'implementation("org.json:json:20250230")',
+                    'implementation("other:guava:33.5.0-android")']:
+            build.write_text(bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                list(gradle.scan(root, config))
+
+    def test_jacoco_only_edits_live_declarations(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        build = root / "build.gradle.kts"
+        examples = ('/*\njacoco { toolVersion = "0.8.10" }\n*/\n'
+                    'val sample = """\njacoco.toolVersion = "0.8.11"\n"""\n')
+        live = 'jacoco {\n    // coverage tool\n    toolVersion = "0.8.14" // fixed\n}\n'
+        build.write_text(examples + live)
+        item, = gradle.scan(root, {"files": [build.name]})
+        self.assertEqual(item["current"], "0.8.14")
+        gradle.edit_pins(root, [dict(item, latest="0.8.16")])
+        self.assertEqual(build.read_text(), examples + live.replace("0.8.14", "0.8.16"))
+
+    def test_google_repository_is_explicit(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = root / "settings.gradle.kts"
+        for enabled, decl, ok in [(False, "google()", False), (True, "google()", True),
+                                  (True, "google() { content {} }", False),
+                                  (True, 'maven("https://example.org")', False)]:
+            settings.write_text("pluginManagement {\nrepositories {\ngoogle()\nmavenCentral()\n"
+                                "gradlePluginPortal()\n}\n}\ndependencyResolutionManagement {\n"
+                                "repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n"
+                                "repositories {\n    " + decl + "\n    mavenCentral()\n}\n}\n")
+            report = {}
+            sources.inspect(root, {settings.name},
+                            {"gradle": dict(files=[settings.name], googleMaven=enabled)}, report)
+            self.assertEqual(not report.get("extensionsNeeded"), ok)
+            if ok:
+                good = settings.read_text()
+        build = root / "build.gradle.kts"
+        files = [settings.name, build.name]
+        self.assertTrue(sources.google_repositories(good + 'val pin = Regex("""java=(\\d+)""")\n'))
+        self.assertTrue(sources.google_repositories(good + 'val pin = Regex("""^java=\\d+$""")\n'))
+        for script, extra in [
+            (good + 'val pin = Regex("""^java=$name""")\n', ""),
+            (good + 'val pin = Regex("""^java=${name}""")\n', ""),
+            ('val fake = """\n' + good + '"""\n', ""),
+            ("/*\n" + good + "*/\nrootProject.name = \"other\"", ""),
+            (good.replace("FAIL_ON_PROJECT_REPOS", "PREFER_PROJECT"), ""),
+            (good, "buildscript { repositories { gradlePluginPortal() } }"),
+            (good, "repositories { mavenCentral() }"),
+        ]:
+            settings.write_text(script)
+            build.write_text(extra)
+            report = {}
+            sources.inspect(root, set(files), {"gradle": dict(files=files, googleMaven=True)}, report)
+            self.assertTrue(report.get("extensionsNeeded"), (script, extra))
+
+    def test_android_build_tools_pin(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "build.gradle.kts"
+        path.write_text('/*\nbuildToolsVersion = "35.0.0"\n*/\nandroid {\n    buildToolsVersion = "36.0.0"\n}\n')
+        item, = gradle.scan(root, {"files": [path.name]})
+        self.assertEqual((item["id"], item["current"], item["agentEdit"]),
+                         ("tool:android-build-tools", "36.0.0", True))
+        for value in ("versions.buildTools", '"36.0.0" + suffix', '"37.0.0-rc1"',
+                      '"36.0.0"\nbuildToolsVersion = "37.0.0"'):
+            path.write_text(f"buildToolsVersion = {value}\n")
+            with self.assertRaises(ValueError):
+                list(gradle.scan(root, {"files": [path.name]}))
+        payload = b"linux sdk archive"
+        checksum = hashlib.sha1(payload, usedforsecurity=False).hexdigest()
+
+        def package(v, channel="0"):
+            return f'''<remotePackage path="build-tools;{v}"><channelRef ref="channel-{channel}"/>
+                <revision><major>{v.split('.')[0]}</major><minor>0</minor><micro>0</micro></revision>
+                <archives><archive><complete><size>{len(payload)}</size>
+                <checksum type="sha1">{checksum}</checksum><url>build-tools_r{v}_linux.zip</url>
+                </complete><host-os>linux</host-os></archive></archives></remotePackage>'''
+
+        catalog = ("<root>" + package("36.0.0") + package("37.0.0") + package("38.0.0-rc1")
+                   + package("39.0.0", "1") + "</root>").encode()
+
+        def response(req, timeout):
+            data = io.BytesIO(catalog if req.full_url.endswith(".xml") else archive)
+            data.url = req.full_url
+            data.headers = {"Last-Modified": "Thu, 01 Jan 1970 00:01:40 GMT"}
+            return data
+
+        policy = {"gradle": {"googleMaven": True}}
+        with patch.object(registry.HTTP, "open", side_effect=response):
+            for archive, cutoff, expected in [(payload, 99, "cooling"), (payload, 100, "ready"),
+                                              (payload[:-1] + b"!", 100, "unknown")]:
+                row = registry.decide(item.copy(), cutoff, policy)
+                self.assertEqual(row["status"], expected, row)
+                if expected != "unknown":
+                    self.assertEqual(row["latest"], "37.0.0")
+                    self.assertEqual(row["identity"], "sha256:" + hashlib.sha256(payload).hexdigest())
+            with patch.object(registry.HTTP, "open") as remote:
+                self.assertEqual(registry.decide(item.copy(), 100, {})["status"], "unknown")
+                remote.assert_not_called()
+            archive = payload
+            standalone = dict(item, archive="build-tools_r36.0.0_linux.zip",
+                              pinned="sha256:" + hashlib.sha256(payload).hexdigest())
+            self.assertEqual(registry.decide(standalone, 100, {})["status"], "current")
+            catalog = catalog.replace(b"<major>37", b"<major>38")
+            self.assertEqual(registry.decide(item.copy(), 100, policy)["status"], "unknown")
+
+    def test_android_archive_selection_and_evidence(self):
+        data = b"archive"
+        checksum = hashlib.sha1(data, usedforsecurity=False).hexdigest()
+        def package(api, rev, channel=0):
+            return f'''<remotePackage path="platforms;android-{api}"><channelRef ref="channel-{channel}"/>
+                <revision><major>{rev}</major></revision><archives><archive><complete><size>7</size>
+                <checksum type="sha1">{checksum}</checksum><url>platform-{api}_r0{rev}.zip</url>
+                </complete></archive></archives></remotePackage>'''
+        xml = "<root>" + package(35, 2) + package(36, 4) + package(35, 3, 1) + "</root>"
+        def response(req, timeout):
+            self.assertTrue(req.full_url.endswith(("/platform-35_r02.zip", "/platform-35_r01.zip")))
+            stream = io.BytesIO(b"old" if req.full_url.endswith("r01.zip") else data)
+            stream.url = req.full_url
+            stream.headers = {"Last-Modified": "Thu, 01 Jan 1970 00:01:40 GMT", "Content-Length": "3"}
+            return stream
+        item = dict(kind="sdk", name="android-platform-35", id="tool:android-platform-35",
+                    current="1", archive="platform-35_r01.zip", pinned="sha256:" + hashlib.sha256(b"old").hexdigest())
+        with patch.object(registry, "request", return_value=xml), patch.object(registry.HTTP, "open", side_effect=response):
+            self.assertEqual(registry.decide(item.copy(), 99, {})["status"], "cooling")
+            self.assertEqual(registry.decide(item.copy(), 100, {})["status"], "ready")
+            stale = dict(item, pinned="sha256:" + "a"*64)
+            self.assertEqual(registry.decide(stale, 100, {})["status"], "unknown")
+            same = dict(item, current="2", archive="platform-35_r02.zip")
+            self.assertEqual(registry.decide(same, 100, {})["status"], "unknown")
+            for data in (b"short", b"archive!", b"altered"):
+                self.assertEqual(registry.decide(item.copy(), 100, {})["status"], "unknown")
+
+    def test_python_wheel_targets_hashes_and_cutoff(self):
+        def wheel(version, tag, char, stamp):
+            return dict(filename=f"demo-{version}-{tag}.whl", packagetype="bdist_wheel",
+                        yanked=False, requires_python=">=3.9,<4", digests={"sha256": char*64},
+                        upload_time_iso_8601=registry.utc(stamp))
+        item = dict(kind="pypi", id="pypi:demo", name="demo", current="1", hashes=["a"*64, "b"*64],
+                    python="3.12", glibc="2.36", platforms=["linux/amd64", "linux/arm64"], direct=True)
+        installed = [wheel("1", "py3-none-any", "a", 1), wheel("1", "cp312-cp312-win32", "b", 2)]
+        x64 = wheel("3", "cp39-abi3-manylinux2014_x86_64", "c", 7)
+        arm = wheel("3", "cp312-cp312-manylinux_2_36_aarch64", "d", 10)
+        other = wheel("3", "cp313-cp313-win32", "e", 12)
+        def check(files, cutoff=10, **updates):
+            response = dict(info=dict(name="demo", version="3"),
+                            releases={"1": installed, "2": [wheel("2", "py3-none-any", "f", 5)], "3": files})
+            with patch.object(registry, "request", return_value=json.dumps(response)):
+                return registry.decide(dict(item, **updates), cutoff, {})
+        self.assertEqual(check([x64, arm])["status"], "ready")
+        self.assertEqual(check([x64, arm, other])["status"], "cooling")
+        self.assertEqual(check([x64, arm], 1)["status"], "audit")
+        self.assertEqual(check([x64], direct=False)["status"], "current")
+        for bad in ([], [dict(arm, requires_python=">=3.13")], [dict(arm, yanked=True)],
+                    [dict(arm, filename=arm["filename"].replace("2_36", "2_37"))]):
+            self.assertEqual(check([x64] + bad)["status"], "unknown")
+        installed[1]["yanked"] = True
+        self.assertEqual(check([x64, arm])["status"], "unknown")
+
+    def test_gradle_logical_artifact_paths(self):
+        self.addCleanup(registry.artifact_date.cache_clear)
+        for group, module, version, filename, relative in [
+            ("androidx.test", "ui-android", "1.2.0", "ui.aar", "ui-android-1.2.0.aar"),
+            ("com.google.guava", "guava", "33.7.2-jre", "guava-33.7.2-android.jar",
+             "../33.7.2-android/guava-33.7.2-android.jar"),
+        ]:
+            gav = f"{group}:{module}:{version}"
+            logical = (gav, filename)
+            metadata = (gav, f"{module}-{version}.module")
+            sha = hashlib.sha256(b"artifact").hexdigest()
+            component = dict(group=group, version=version, module=module)
+            if module == "ui-android":
+                component.update(module="ui", url="../../ui/1.2.0/ui-1.2.0.module")
+
+            def respond(req, timeout):
+                url = req.full_url
+                if url.endswith(".module"):
+                    data = body
+                elif (url.endswith(".pom") or url.endswith("/" + relative.split("../")[-1])
+                      or (module == "ui-android" and url.endswith("/ui.aar"))):
+                    data = b"artifact"
+                else:
+                    raise registry.urllib.error.HTTPError(url, 404, "", {}, None)
+                stream = io.BytesIO(data)
+                stream.url = url
+                stream.headers = {"Last-Modified": "Thu, 01 Jan 1970 00:00:10 GMT" if url.endswith("/ui.aar")
+                                  else "Thu, 01 Jan 1970 00:01:40 GMT"}
+                return stream
+
+            def check(files, cutoff=100, bad_metadata=False, bad_artifact=False):
+                nonlocal body
+                registry.artifact_date.cache_clear()
+                body = json.dumps(dict(component=component, variants=[dict(files=files)])).encode()
+                old = {metadata: "0" * 64 if bad_metadata else hashlib.sha256(body).hexdigest()}
+                return gradle.delta(old, {**old, logical: "f" * 64 if bad_artifact else sha}, cutoff, google=True)
+
+            body = b""
+            entry = dict(name=filename, url=relative)
+            with self.subTest(gav=gav), patch.object(registry.HTTP, "open", side_effect=respond):
+                row, = check([entry, entry])
+                self.assertTrue(row["source"].endswith("/" + relative.split("../")[-1]))
+                self.assertNotIn("../", row["source"])
+                with self.assertRaisesRegex(ValueError, "cooling"):
+                    check([entry], cutoff=99)
+                for opts in (dict(bad_metadata=True), dict(bad_artifact=True)):
+                    with self.assertRaises(ValueError):
+                        check([entry], **opts)
+                for bad in ([dict(entry, sha256="0"*64)], [dict(entry, url="../../private")],
+                            [dict(entry, url="https://other.invalid/file")], [entry, dict(entry, url="other.jar")]):
+                    with self.assertRaises(ValueError):
+                        check(bad)
+
+    def test_maven_tracks_prereleases_and_age(self):
+        self.addCleanup(registry.artifact_date.cache_clear)
+        for name, current, candidates, latest, status in [
+            ("org.json:json", "20250517", ["20261213"], "20261213", "ready"),
+            ("com.google.guava:guava", "33.5.0-android", ["33.8.0-android", "34.0.0-jre"],
+             "33.8.0-android", "ready"),
+            ("androidx.example:lib", "1.0.0-beta01", ["0.9.0", "1.0.0-beta02"], "1.0.0-beta01", "audit"),
+            ("androidx.example:lib", "1.0.0-beta01", ["1.0.0", "1.1.0-alpha01"], "1.0.0", "ready"),
+            ("androidx.example:lib", "1.0.0", ["1.1.0", "1.2.0"], "1.2.0", "cooling"),
+        ]:
+            with self.subTest(name=name, candidates=candidates):
+                registry.artifact_date.cache_clear()
+                versions = "".join(f"<version>{v}</version>" for v in [current, *candidates])
+                xml = f"<metadata><versioning><versions>{versions}</versions></versioning></metadata>"
+                headers = {"Last-Modified": "Thu, 01 Jan 1970 00:01:40 GMT"}
+                item = dict(kind="maven", name=name, current=current, id="maven:" + name)
+                with patch.object(registry, "request", side_effect=[xml, headers]):
+                    row = registry.decide(item, 99 if status == "cooling" else 100, {"gradle": {"googleMaven": True}})
+                self.assertEqual((row["status"], row.get("latest")), (status, latest))
+                self.assertEqual(row["published"], registry.utc(100))
+                self.assertTrue(row["source"].startswith("https://dl.google.com/"))
+
+    def test_google_artifact_provenance(self):
+        self.addCleanup(registry.artifact_date.cache_clear)
+        def error(code):
+            return registry.urllib.error.HTTPError("https://example.org", code, "", {}, None)
+
+        key = ("androidx.example:lib:1.0.0", "lib-1.0.0.aar")
+        headers = {"Last-Modified": "Thu, 01 Jan 1970 00:01:40 GMT"}
+        with patch.object(registry, "request", return_value=headers) as lookup:
+            row, = gradle.delta({}, {key: "a"}, 100, google=True)
+            self.assertEqual(row["source"], registry.GOOGLE + "/androidx/example/lib/1.0.0/lib-1.0.0.aar")
+            with self.assertRaisesRegex(ValueError, "cooling"):
+                gradle.delta({}, {key: "a"}, 99, google=True)
+            self.assertTrue(gradle.evidence(key, 100)["source"].startswith(registry.CENTRAL))
+        xml = b"<metadata><versioning><versions><version>1.0.0</version></versions></versioning></metadata>"
+        item = dict(kind="plugin", name="example:example.gradle.plugin", current="1.0.0", id="plugin:example")
+        for misses, repo in enumerate([registry.GOOGLE, registry.CENTRAL, registry.PORTAL]):
+            registry.artifact_date.cache_clear()
+            with patch.object(registry, "request", side_effect=[error(404)] * misses + [xml, headers]) as lookup:
+                row = registry.decide(item.copy(), 100, {"gradle": {"googleMaven": True}})
+                self.assertEqual(row["status"], "current")
+                self.assertTrue(row["source"].startswith(repo))
+        for responses in [[error(403)], [error(503)], [xml, {}], [xml, error(404)]]:
+            registry.artifact_date.cache_clear()
+            with patch.object(registry, "request", side_effect=responses) as lookup:
+                row = registry.decide(item.copy(), 100, {"gradle": {"googleMaven": True}})
+                self.assertEqual(row["status"], "unknown")
+                self.assertEqual(lookup.call_count, len(responses))
+
+    def test_google_binds_component_origin_and_classpath_bytes(self):
+        self.addCleanup(registry.artifact_date.cache_clear)
+        gav = "example:implementation:2.0"
+        keys = [(gav, "implementation-2.0." + ext) for ext in ("pom", "jar")]
+        checksums = {key: hashlib.sha256(key[1].encode()).hexdigest() for key in keys}
+        available = {registry.PORTAL: {key[1]: key[1].encode() for key in keys}}
+
+        def respond(req, timeout):
+            filename = req.full_url.rsplit("/", 1)[-1]
+            origin = req.full_url.partition("/example/")[0]
+            if filename not in available.get(origin, {}):
+                raise registry.urllib.error.HTTPError(req.full_url, 404, "", {}, None)
+            stream = io.BytesIO(available[origin][filename])
+            stream.url = req.full_url
+            stream.headers = {"Last-Modified": "Thu, 01 Jan 1970 00:01:40 GMT"}
+            return stream
+
+        with patch.object(registry.HTTP, "open", side_effect=respond):
+            with self.assertRaises(registry.urllib.error.HTTPError):
+                gradle.delta({}, checksums, 100, google=True)
+            rows = gradle.delta({}, checksums, 100, google=True, plugins={gav})
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(all(row["source"].startswith(registry.PORTAL) for row in rows))
+            registry.artifact_date.cache_clear()
+            available[registry.GOOGLE] = {keys[0][1]: keys[0][1].encode()}
+            with self.assertRaises(registry.urllib.error.HTTPError):
+                gradle.delta({}, checksums, 100, google=True, plugins={gav})
+            available[registry.GOOGLE][keys[1][1]] = b"different bytes"
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                gradle.delta({}, checksums, 100, google=True, plugins={gav})
 
     def test_docker_large_registry_uses_exact_hub_digest_and_date(self):
         tags = ["1.0-" + str(n) for n in range(1200)] + ["9.9", "12.1", "13", "13.1-rc", "14.0-alpine"]
@@ -421,6 +921,296 @@ ktlint {
 
 
 class Workflow(unittest.TestCase):
+    def test_python_locked_requirements_and_docker_consumers(self):
+        digest = "a" * 64
+        Path("src").mkdir()
+        prod = Path("src/requirements.in")
+        tests = Path("src/test-requirements.in")
+        prod.write_text("Example_Pkg[fast]==1.2.3\n")
+        tests.write_text("-r requirements.in\nTestlib==2.0\n")
+        lock = f"example-pkg==1.2.3 \\\n    --hash=sha256:{digest}\nchild==3.1 --hash=sha256:{digest}\n"
+        prod.with_suffix(".lock").write_text(lock)
+        tests.with_suffix(".lock").write_text(lock + f"testlib==2.0 --hash=sha256:{digest}\n")
+        config = dict(version="3.12", inputs=[str(prod), str(tests)], platforms=["linux/amd64", "linux/arm64"],
+                      glibc="2.36")
+        dockerfile = Path("Dockerfile")
+        install = "RUN pip install --disable-pip-version-check --no-cache-dir --require-hashes --only-binary=:all: -r requirements.lock"
+        text = "FROM scratch\nCOPY src/requirements.lock ./\n" + install + "\n"
+        dockerfile.write_text(text)
+        policy = dict(python=config)
+        unconfigured = {}
+        update.plan_local(self.root, {}, unconfigured)
+        self.assertIn(str(tests), {g["path"] for g in unconfigured["extensionsNeeded"]})
+        rows = {i["id"]: i for i in update.plan_local(self.root, policy, self.report)}
+        self.assertEqual(set(rows), {"pypi:example-pkg", "pypi:child", "pypi:testlib"})
+        self.assertTrue(rows["pypi:example-pkg"]["direct"])
+        self.assertFalse(rows["pypi:child"]["direct"])
+        self.assertTrue(all(i["agentEdit"] for i in rows.values()))
+        self.assertEqual(self.report.get("extensionsNeeded"), [dict(path="Dockerfile", source="container")])
+        for bad in (text.replace("--require-hashes", ""), text.replace("src/", "other/"),
+                    text.rstrip() + " && curl https://example.invalid\n",
+                    text.replace("RUN pip", "FROM scratch\nRUN pip")):
+            dockerfile.write_text(bad)
+            report = {}
+            update.plan_local(self.root, policy, report)
+            self.assertIn("external install or download", {g["source"] for g in report["extensionsNeeded"]})
+        for bad in ("-r ../other.in", "--index-url https://example.invalid", "lib @ git+ssh://example.invalid",
+                    "Example-Pkg==1.2.4", "-r test-requirements.in"):
+            tests.write_text(bad + "\n")
+            with self.assertRaises(ValueError):
+                update.plan_local(self.root, policy, {})
+        tests.write_text("-r requirements.in\nTestlib==2.0\n")
+        for bad in (lock.replace("1.2.3", "1.2.4"), lock.replace(digest, "b"*64),
+                    lock.replace("--hash=sha256:", "")):
+            prod.with_suffix(".lock").write_text(bad)
+            with self.assertRaises(ValueError):
+                update.plan_local(self.root, policy, {})
+        prod.with_suffix(".lock").write_text(lock)
+        tests.with_suffix(".lock").write_text(lock.split("child")[0] + f"testlib==2.0 --hash=sha256:{digest}\n")
+        with self.assertRaisesRegex(ValueError, "missing Python lock entries"):
+            update.plan_local(self.root, policy, {})
+
+    def test_python_docker_line_and_platform_evidence(self):
+        spec = dict(name="python", path="Dockerfile", suffix="-slim", versionLine="3.12",
+                    platforms=["linux/amd64", "linux/arm64"])
+        ref = "python:3.12.3-slim@sha256:" + "1" * 64
+        rows = [dict(os="linux", architecture=a, last_pushed=registry.utc(t), digest="sha256:" + n*64)
+                for a, t, n in [("amd64", 4, "a"), ("arm64", 12, "b")]]
+
+        def candidate(platforms, existing=None, next_tag="3.12.4"):
+            item = pins.image("Dockerfile", "FROM " + ref, spec)
+            def hub(url):
+                tag = url.rsplit("/", 1)[1]
+                current = tag.startswith("3.12.3-")
+                return json.dumps(dict(name=tag, digest="sha256:" + ("1" if current else "2") * 64,
+                                       tag_last_pushed=registry.utc(3), images=existing if current else platforms))
+            with patch.object(pins, "pull_headers", return_value={}), \
+                    patch.object(pins, "registry_json", return_value=dict(name="library/python",
+                                 tags=[next_tag + "-slim", "3.15.1-slim"])), patch.object(pins, "request", side_effect=hub):
+                return registry.decide(item, 10, {})
+        old = [rows[0], dict(rows[1], last_pushed=registry.utc(5))]
+        self.assertEqual(candidate(rows, old)["latest"], "3.12.4")
+        self.assertEqual(candidate(rows, old)["status"], "cooling")
+        self.assertEqual(candidate(old, rows)["status"], "audit")
+        self.assertEqual(candidate(old, rows, "3.12.3")["status"], "audit")
+        self.assertEqual(candidate(old, old, "3.12.3")["status"], "current")
+        for bad in (rows[:1], rows + rows[:1], [rows[0], dict(rows[1], digest="bad")],
+                    [rows[0], dict(rows[1], last_pushed=None)]):
+            self.assertEqual(candidate(bad, old)["status"], "unknown")
+        with self.assertRaises(ValueError):
+            pins.image("Dockerfile", ref, dict(spec, versionLine="3.13"))
+
+    def test_script_image_consumers_must_match_build_and_pin(self):
+        ref = "postgres:18.3-bookworm@sha256:" + "a"*64
+        policy = dict(delivery=dict(images=[dict(name="postgres", suffix="-bookworm", path="test.sh")]))
+        script = (f"pg='{ref}'\ndocker build --target tests -t demo:test-local .\n"
+                  'docker run --rm -d --name "$name" -e "PGPASSWORD=$password" "$pg" >/dev/null\n'
+                  'docker run --pull=never -d --network "$name" \\\n  -e "DB=postgresql://db:$password@$name/db" demo:test-local >/dev/null\n')
+        def gaps(text):
+            Path("test.sh").write_text(text)
+            report = {}
+            update.plan_local(self.root, policy, report)
+            return report.get("extensionsNeeded", [])
+        self.assertEqual(gaps(script), [])
+        for bad in (script.replace("--pull=never ", ""), script.replace("-t demo", "-t other"),
+                    script.replace('"$pg"', 'other:latest'), script.replace("docker build", "pg=other\ndocker build"),
+                    script.replace("demo:test-local >", "demo:test-local && curl x >")):
+            self.assertTrue(gaps(bad), bad)
+
+    def test_script_sdk_pins(self):
+        script = Path("fetch-sdk.sh")
+        archive = "platform-35_r02.zip"
+        shell = (f'set -euo pipefail\ncurl -fSL --proto \'=https\' https://dl.google.com/android/repository/{archive} -o "$scratch/p.zip"\n'
+                 'sha256sum -c <<EOF\n' + 'a'*64 + '  $scratch/p.zip\nEOF\n')
+        script.write_text(shell)
+        helper = Path("tools.py")
+        python = ('REPO = "https://dl.google.com/android/repository/"\n'
+                  'PACKAGES = (("platform-tools_r37.0.3-linux.zip", "' + 'b'*64 + '", ""),)\n')
+        helper.write_text(python)
+        config = dict(androidArchives=[script.name, helper.name])
+        missing = {}
+        update.plan_local(self.root, config, missing)
+        self.assertEqual(missing["extensionsNeeded"][0]["path"], helper.name)
+        python += ('for url, digest, target in PACKAGES:\n'
+                   '    run("curl", "-fSL", "--proto", "=https", REPO + url, "-o", archive)\n'
+                   '    if hashlib.sha256(archive.read_bytes()).hexdigest() != digest: raise ValueError\n')
+        helper.write_text(python)
+        config["androidInstallerReviews"] = {helper.name: hashlib.sha256(helper.read_bytes()).hexdigest()}
+        items = update.plan_local(self.root, config, self.report)
+        self.assertEqual({i["archive"] for i in items}, {archive, "platform-tools_r37.0.3-linux.zip"})
+        self.assertTrue(all(i["agentEdit"] for i in items))
+        self.assertNotIn("extensionsNeeded", self.report)
+        self.assertEqual(self.report["checkedSources"][0]["path"], helper.name)
+        for drift in (python + 'requests.get(os.environ["EXTRA_URL"])\n',
+                      python.split('    if hashlib')[0]):
+            helper.write_text(drift)
+            report = {}
+            update.plan_local(self.root, config, report)
+            self.assertIn("review", report["extensionsNeeded"][0]["source"])
+            self.assertNotIn("checkedSources", report)
+        for extra in ('urlopen("https://other.invalid/tool")', 'run("curl", REPO + "other.zip")',
+                      'subprocess.run(["pip", "install", "other"])'):
+            helper.write_text(python + extra + "\n")
+            report = {}
+            update.plan_local(self.root, config, report)
+            self.assertIn("external install or download", {g["source"] for g in report["extensionsNeeded"]})
+        helper.write_text(python)
+        for file, good, bad in ((script, shell, shell.replace("$scratch/p.zip\n", "$scratch/no.zip\n")),
+                                (script, shell, shell.replace("sha256sum", 'unzip "$scratch/p.zip"\nsha256sum')),
+                                (script, shell, shell.replace("set -euo pipefail", "set +e")),
+                                (script, shell, shell.replace("sha256sum", "if sha256sum") + "then :; fi\n"),
+                                (helper, python, python.replace("dl.google.com", "example.invalid")),
+                                (helper, python, python.replace('"platform-tools', '"../platform-tools')),
+                                (helper, python, python + "PACKAGES = load()\n")):
+            file.write_text(bad)
+            with self.assertRaises(ValueError):
+                update.plan_local(self.root, config, {})
+            file.write_text(good)
+        script.write_text(shell + "curl https://other.invalid/archive\n")
+        report = {}
+        update.plan_local(self.root, config, report)
+        self.assertEqual(report["extensionsNeeded"], [dict(path=script.name, line=6, source="external install or download")])
+
+    def test_android_build_tools_module_inventory(self):
+        files = ["app/build.gradle.kts", "lib/build.gradle.kts"]
+        policy = {"gradle": {"files": files}}
+        for path in files:
+            Path(path).parent.mkdir()
+            Path(path).write_text('android.buildToolsVersion = "36.0.0"\n')
+        with patch.object(gradle, "inventory", return_value={}):
+            item, = update.plan_local(self.root, policy, {})
+            self.assertEqual((item["id"], item["paths"]), ("tool:android-build-tools", files))
+            Path("sdk.py").write_text(f'REPO = "{registry.SDK}/"\n'
+                                      'PACKAGES = (("build-tools_r36_linux.zip", "' + 'a'*64 + '", ""),)\n')
+            combined = dict(policy, androidArchives=["sdk.py"])
+            both, = update.plan_local(self.root, combined, {})
+            self.assertEqual(both["paths"], ["sdk.py", *files])
+            Path("sdk.py").write_text(Path("sdk.py").read_text().replace("r36_", "r35_"))
+            with self.assertRaisesRegex(ValueError, "inconsistent SDK"):
+                update.plan_local(self.root, combined, {})
+            Path(files[1]).write_text('android.buildToolsVersion = "37.0.0"\n')
+            with self.assertRaisesRegex(ValueError, "inconsistent Android"):
+                update.plan_local(self.root, policy, self.report)
+            self.assertEqual(self.report["extensionsNeeded"][-1]["path"], files[1])
+
+    def test_unreviewed_installer_stops_automatic_changes(self):
+        self.policy["androidArchives"] = ["tools.py"]
+        self.report["extensionsNeeded"] = [dict(path="tools.py", source="review downloads")]
+        self.assertEqual(self.perform([]), "agent-updates-required")
+        self.assertIn("Android installer", self.report["diagnostic"])
+        self.assertEqual(update.git("rev-parse", "HEAD"), self.base)
+
+    def test_android_sdk_agent_handoff(self):
+        self.items = [dict(id="tool:android-build-tools", kind="sdk", name="android-build-tools",
+                           current="36.0.0", latest="37.0.0", status="ready", agentEdit=True)]
+        self.assertEqual(self.perform([]), "agent-updates-required")
+        self.assertEqual(self.report["agentUpdates"], ["tool:android-build-tools"])
+        self.assertEqual(self.report["attempts"], 0)
+        self.assertEqual(update.git("rev-parse", "HEAD"), self.base)
+
+    def test_bun_compatibility_floor_is_not_a_tool_pin(self):
+        Path("bun.lock").write_text(json.dumps(dict(lockfileVersion=2, workspaces={"": {}}, packages={})))
+        for engines in [{"bun": ">=1.3.0"}, {"bun": "1.3.0"}, {"bun": ">=1.3.0 || >=2.0.0"},
+                        {"bun": ">=1.03.0"}, {"bun": ">=1.3.0", "npm": "10"}, {"bun": None},
+                        {"bun": ">=1.3.0", "node": ">=22.0.0"}, {"bun": ">=1.3"},
+                        {"bun": ">=1.3.0-beta.1"}, {"bun": [">=1.3.0"]}, {}, None]:
+            Path("package.json").write_text(json.dumps(dict(engines=engines)))
+            report = {}
+            self.assertEqual(update.plan_local(self.root, dict(bun=["."]), report), [])
+            if engines == {"bun": ">=1.3.0"}:
+                self.assertNotIn("extensionsNeeded", report)
+                self.assertEqual(report["acceptedSources"][0]["source"], "Bun compatibility minimum >=1.3.0")
+            else:
+                self.assertEqual(report["extensionsNeeded"][0]["source"], "package.json engines")
+
+    def test_bun_manager_and_node_minimum(self):
+        manifest = Path("package.json")
+        package = dict(packageManager="bun@1.4.4", engines={"node": ">=22.12.0"})
+        manifest.write_text(json.dumps(package))
+        Path("bun.lock").write_text(json.dumps(dict(lockfileVersion=2, workspaces={"": {}}, packages={})))
+        policy = dict(bun=["."])
+        item, = update.plan_local(self.root, policy, self.report)
+        self.assertEqual((item["id"], item["current"]), ("tool:bun", "1.4.4"))
+        self.assertNotIn("extensionsNeeded", self.report)
+        self.assertIn(">=22.12.0", self.report["acceptedSources"][0]["source"])
+        evidence = dict(latest="1.5.0", identity="sha256:" + "a" * 64, published=registry.utc(10))
+        with patch.object(pins, "tool", return_value=evidence):
+            self.assertEqual(registry.decide(item.copy(), 9, policy)["status"], "cooling")
+            ready = registry.decide(item.copy(), 10, policy)
+            self.assertEqual(ready["status"], "ready")
+            self.assertEqual(registry.decide(dict(item, current="1.5.0"), 10, policy)["status"], "current")
+        for key, value in [("packageManager", "bun@latest"), ("packageManager", "npm@10.0.0"),
+                           ("engines", {"node": "22.12.0"}), ("engines", {"node": ">=22.12.0", "npm": "9"}),
+                           ("engines", {"node": ">=22.12.0 || >=24.0.0"})]:
+            manifest.write_text(json.dumps(dict(package, **{key: value})))
+            report = {}
+            update.plan_local(self.root, policy, report)
+            self.assertEqual(report["extensionsNeeded"][0]["source"], "package.json " + key)
+
+    def test_electron_runtime_targets_follow_the_locked_direct_package(self):
+        Path("package.json").write_text('{"devDependencies":{"electron":"45.0.0"}}')
+        Path("bun.lock").write_text(json.dumps(dict(lockfileVersion=2, workspaces={"": {}},
+            packages={"electron": ["electron@45.0.0", "", {}, "sha512-example"]})))
+        policy = {"bun": ["."]}
+        with patch.object(update, "event"):
+            items = update.plan_local(self.root, policy, self.report)
+            self.assertEqual(self.report["extensionsNeeded"][0]["path"], "package.json")
+            self.assertEqual(registry.decide(items[0], 1, policy)["status"], "unknown")
+            targets = ["linux-x64", "linux-arm64"]
+            policy["electron"] = {".": targets}
+            report = {}
+            items = update.plan_local(self.root, policy, report)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["electronTargets"], targets)
+            self.assertNotIn("extensionsNeeded", report)
+            for wrong in [[], ["linux-x64"] * 2, ["../../other"], "linux-arm64"]:
+                with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                    update.plan_local(self.root, {**policy, "electron": {".": wrong}}, {})
+            Path("package.json").write_text('{}')
+            with self.assertRaises(ValueError):
+                update.plan_local(self.root, policy, {})
+            report = {}
+            update.plan_local(self.root, {"bun": ["."]}, report)
+            self.assertEqual(report["extensionsNeeded"][0]["path"], "bun.lock")
+
+    def test_electron_one_cooldown_with_verified_resolution(self):
+        policy = dict(bun=["."], electron={".": ["linux-x64"]})
+        Path("package.json").write_text('{"devDependencies":{"electron":"1.0.0"}}')
+        lock = dict(lockfileVersion=1, workspaces={"": {}},
+                    packages={"electron": ["electron@1.0.0", "", {}, "sha512-lock"]})
+        Path("bun.lock").write_text(json.dumps(lock))
+        npm = ("npm", "2.0.0", {"1.0.0": registry.utc(1), "2.0.0": registry.utc(10)},
+               {"1.0.0": "sha512-lock", "2.0.0": "sha512-new"})
+
+        def plan(cutoff):
+            item, = update.plan(self.root, policy, cutoff, self.folder / "history.json", self.report)
+            return item
+
+        def resolve(*args):
+            lock["packages"]["electron"] = ["electron@2.0.0", "", {}, "sha512-new"]
+            Path("bun.lock").write_text(json.dumps(lock))
+
+        def evidence(version, *args):
+            return {n: "sha256:" + "1" * 64 for n in ("SHASUMS256.txt", f"electron-v{version}-linux-x64.zip")}
+
+        with patch.object(registry, "npm", return_value=npm), \
+                patch.object(electron, "archives", side_effect=evidence) as verify:
+            self.assertEqual(plan(9)["status"], "cooling")
+            item = plan(10)
+            self.assertEqual(item["status"], "ready")
+            self.assertEqual(set(item["electronArchives"]), {"1.0.0", "2.0.0"})
+            self.assertEqual(verify.call_count, 4)
+            with self.assertRaisesRegex(ValueError, "stale Electron"):
+                bun.apply(self.root, [dict(item, electronArchives={})], 10, resolve)
+            with self.assertRaisesRegex(ValueError, "stale Electron"):
+                bun.apply(self.root, [dict(item, electronArchives={"1.0.0": {}, "2.0.0": {}})], 10, resolve)
+            bun.apply(self.root, [item], 10, resolve)
+            self.assertEqual(plan(10)["status"], "current")
+            verify.side_effect = ValueError("bad archive")
+            self.assertEqual(plan(10)["status"], "unknown")
+            self.assertEqual(self.report["unknownSources"], ["bun:.:electron"])
+            self.assertNotIn("extensionsNeeded", self.report)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -585,6 +1375,67 @@ class Workflow(unittest.TestCase):
                           ".sdkmanrc", "Dockerfile", "install.sh"})
         self.assertEqual(result["status"], "inventory")
         self.assertEqual(self.inventory("scan")["status"], "blocked")
+
+    def test_inventory_uses_worktree_after_unstaged_deletions(self):
+        obsolete = Path("old role/agents/reviewer.yaml")
+        obsolete.parent.mkdir(parents=True)
+        obsolete.touch()
+        Path("uv.lock").touch()
+        Path("Dockerfile").write_text("FROM postgres:17.1@sha256:" + "c" * 64 + "\n")
+        policy = dict(base="main", gate=dict(type="inventory-only"), delivery=dict(
+            images=[dict(name="postgres", path="Dockerfile")]))
+        update.save(Path(update.POLICY), policy)
+        update.git("add", ".")
+        update.git("commit", "-qm", "legacy files")
+        obsolete.rename("replacement.sh")
+        obsolete.parent.rmdir()
+        Path("uv.lock").unlink()
+        self.assertNotIn("extensionsNeeded", self.inventory())
+        with patch.object(gh_client, "authenticate"), patch.object(pins, "discover", return_value=dict(
+                latest="17.1", identity="sha256:" + "c" * 64, published=registry.utc(1))):
+            self.assertEqual("scanned", update.workflow("scan", policy, self.folder.parent, self.folder, self.report))
+        self.assertEqual(self.report["counts"], {"current": 1})
+        Path("replacement.sh").write_text("curl https://example.org/tool\n")
+        self.assertEqual({g["path"] for g in self.inventory()["extensionsNeeded"]}, {"replacement.sh"})
+        Path("Dockerfile").unlink()
+        self.assertEqual(self.inventory()["status"], "blocked")
+
+    def test_inventory_keeps_unreadable_linked_and_sparse_inputs(self):
+        Path("roles").mkdir()
+        Path("alias").mkdir()
+        for name in ("roles/build.sh", "alias/build.sh", "offline.yaml", "sparse.yaml", "old.sh"):
+            Path(name).touch()
+        update.git("add", ".")
+        update.git("update-index", "--skip-worktree", "sparse.yaml")
+        Path("sparse.yaml").unlink()
+        Path("roles").rename("old-roles")
+        Path("roles").symlink_to("not-present")
+        Path("alias/build.sh").unlink()
+        Path("alias").rmdir()
+        Path("alias").symlink_to("old-roles")
+        Path("old.sh").unlink()
+        Path("old.sh").symlink_to("missing")
+        Path("new.yaml").symlink_to("manifest")
+        Path("uv.lock").symlink_to("manifest")
+        Path("Cargo.lock").touch()
+        Path("requirements.txt").write_text("curl https://example.org/not-a-script")
+        read = Path.open
+
+        def denied(path, *args, **kwargs):
+            if path.name in ("offline.yaml", "Cargo.lock"):
+                raise PermissionError()
+            return read(path, *args, **kwargs)
+
+        with patch.object(Path, "open", denied):
+            update.plan_local(self.root, self.policy, self.report)
+        self.assertEqual({g["path"] for g in self.report["extensionsNeeded"]
+                          if g["source"] == "unreadable or linked input"},
+                         {"roles/build.sh", "alias/build.sh", "offline.yaml", "sparse.yaml", "old.sh", "new.yaml",
+                          "uv.lock", "Cargo.lock"})
+        self.assertEqual([g["source"] for g in self.report["extensionsNeeded"]
+                          if g["path"] == "requirements.txt"], ["Python"])
+        with self.assertRaisesRegex(ValueError, "unverified dependency source"):
+            update.plan(self.root, self.policy, registry.utc(1), {}, {})
 
     def test_adopt_workflow_and_shared_image_before_configuring_a_build_gate(self):
         workflow = ".github/workflows/check.yml"
@@ -831,7 +1682,7 @@ class Workflow(unittest.TestCase):
         def check(mode, expected):
             report = {}
             with patch.object(pins, "hub_latest", side_effect=lambda repo, *_: latest[repo]), \
-                    patch.object(pins, "hub_tag", side_effect=lambda repo, tag: dict(
+                    patch.object(pins, "hub_tag", side_effect=lambda repo, tag, platforms=(): dict(
                         identity=new if tag == latest[repo] else old, published=registry.utc(1))):
                 self.assertEqual(update.workflow(mode, policy, self.folder.parent, self.folder, report), expected)
             return report

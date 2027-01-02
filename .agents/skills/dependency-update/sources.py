@@ -8,6 +8,8 @@ import re
 import gradle
 import indirect
 import pins
+import pypi
+import registry
 
 
 MANIFESTS = {
@@ -15,7 +17,7 @@ MANIFESTS = {
                   "yarn.lock pnpm-lock.yaml pnpm-workspace.yaml deno.json* deno.lock",
     "Gradle": "*.gradle *.gradle.kts *.versions.toml gradle-wrapper.properties gradle.lockfile",
     "JVM": "pom.xml maven-wrapper.properties build.sbt deps.edn",
-    "Python": "requirements*.txt requirements*.in constraints*.txt pyproject.toml setup.py setup.cfg "
+    "Python": "*requirements*.txt *requirements*.in *requirements*.lock constraints*.txt pyproject.toml setup.py setup.cfg "
               "uv.lock Pipfile* poetry.lock pdm.lock environment.yml",
     "Go": "go.mod go.sum go.work",
     "Rust": "Cargo.toml Cargo.lock",
@@ -87,6 +89,10 @@ def inputs(policy):
     paths.update(delivery.get("workflows", []))
     if delivery.get("sdkman"):
         paths.add(".sdkmanrc")
+    if "python" in policy:
+        files = pypi.paths(policy["python"])
+        paths.update(files)
+        paths.update(files.values())
     return paths
 
 
@@ -129,8 +135,60 @@ def install_hint(command, previous):
     return hint
 
 
-def inspect(root, files, policy, report):
+def google_repositories(text):
+    """Only opt in when both plugin and library resolution match our lookup order."""
+    code = re.sub(r"(?m)^[ \t]*//.*$", "", text)
+    # Allow a single-line, non-interpolated validation pattern, never a
+    # multiline string which could contain an entire fake repository block.
+    code = re.sub(r'\bRegex\("""(?:[^"$\r\n]|\$(?![\w{`]))*"""\)', "Regex()", code)
+    if "/*" in code or '"""' in code:
+        return False
+    common = r"repositories\s*\{\s*google\(\)\s*mavenCentral\(\)\s*"
+    return (re.search(r"(?m)^\s*pluginManagement\s*\{\s*" + common + r"gradlePluginPortal\(\)\s*\}\s*\}", code)
+            and re.search(r"(?m)^\s*dependencyResolutionManagement\s*\{\s*"
+                          r"repositoriesMode\.set\(RepositoriesMode\.FAIL_ON_PROJECT_REPOS\)\s*"
+                          + common + r"\}\s*\}", code)
+            and len(re.findall(r"\brepositories(?:Mode)?\b", code)) == 3
+            and len(re.findall(r"\b(?:google|mavenCentral|gradlePluginPortal)\s*\(", code)) == 5)
+
+
+def locked_install(line, previous, locks):
+    # Only accept the lock copied into the working directory immediately before install.
+    copy = re.fullmatch(r"COPY\s+([\w./-]+)\s+\./", previous)
+    if not copy or copy[1] not in locks:
+        return False
+    words = line.split()
+    flags = words[3:-2]
+    return (words[:3] == ["RUN", "pip", "install"] and words[-2:] == ["-r", Path(copy[1]).name]
+            and {"--require-hashes", "--only-binary=:all:"} <= set(flags)
+            <= {"--require-hashes", "--only-binary=:all:", "--disable-pip-version-check", "--no-cache-dir"})
+
+
+def docker_consumer(line, prior, refs):
+    # One simple command; never infer which word is the image after unknown options.
+    value = r'"[\w$=:@/.-]+"'
+    match = re.fullmatch(r'docker run\s+(?P<options>(?:(?:--rm|-d|--pull=never|'
+                         rf'(?:--network|--name|-e)\s+{value})\s+)*)'
+                         r'(?:"\$(?P<var>\w+)"|(?P<tag>[\w./:-]+))(?:\s+>/dev/null)?', line)
+    if not match:
+        return False
+    if match["var"]:
+        name = re.escape(match["var"])
+        assignments = [s for s in prior if re.search(rf"\b{name}\s*\+?=", s)]
+        if len(assignments) == 1 and re.fullmatch(rf"""{name}='([^']+)'""", assignments[0]):
+            return assignments[0].split("'")[1] in refs
+    elif "--pull=never" in match["options"].split():
+        build = rf"docker build --target [\w-]+ -t {re.escape(match['tag'])} \."
+        return any(re.fullmatch(build, s) for s in prior)
+    return False
+
+
+def inspect(root, files, policy, report, sdk_lines=None):
     configured = inputs(policy)
+    locks = set(pypi.paths(policy["python"]).values()) if "python" in policy else set()
+    google = policy.get("gradle", {}).get("googleMaven") is True
+    google_found = False
+    bun_manifests = {str(Path(p) / "package.json") for p in policy.get("bun", [])}
     delivery = policy.get("delivery", {})
     helpers = delivery.get("testcontainers")
     selectors = []
@@ -148,20 +206,32 @@ def inspect(root, files, policy, report):
             local = None
         if kind and path not in configured and not (kind == "container" and (images or local)):
             record(report, path, kind)
-        if name in (".npmrc", ".yarnrc.yml"):
+        registry_config = name in (".npmrc", ".yarnrc.yml") or (locks and name in ("pip.ini", "pip.conf", "uv.toml"))
+        if registry_config:
             record(report, path, "registry configuration")
-        if not (kind in ("container", "Gradle", "GitHub Actions", "automation") or path in configured or images
-                or name in ("gradle.properties", "testcontainers.properties", "bunfig.toml", "Makefile")
-                or name.endswith(".user.js")
-                or file.suffix in (".sh", ".bash", ".java", ".kt", ".yml", ".yaml", ".mdx")):
-            continue
-        if file.is_symlink() or not file.is_file():
-            record(report, path, "unreadable or linked input")
+        python = file.suffix == ".py" and not path.startswith(".agents/skills/dependency-update/")
+        scan_text = (kind in ("container", "Gradle", "GitHub Actions", "automation") or path in configured
+                     or images or python or name.endswith(".user.js")
+                     or name in ("gradle.properties", "testcontainers.properties", "bunfig.toml", "Makefile")
+                     or file.suffix in (".sh", ".bash", ".java", ".kt", ".yml", ".yaml", ".mdx"))
+        if not (scan_text or kind or registry_config):
             continue
         try:
+            if not file.is_file() or file.resolve(strict=True) != file.absolute():
+                record(report, path, "unreadable or linked input")
+                continue
+            if not scan_text:
+                # Check access without parsing an unsupported lockfile as a script.
+                with file.open("rb") as manifest:
+                    manifest.read(1)
+                continue
             text = file.read_text(errors="replace")
-        except OSError:
+        except (OSError, RuntimeError):
             record(report, path, "unreadable or linked input")
+            continue
+        if python:
+            if path not in policy.get("androidArchives", []) and registry.SDK + "/" in text:
+                record(report, path, "unconfigured Android SDK installer")
             continue
         if name == "package.json":
             try:
@@ -172,14 +242,27 @@ def inspect(root, files, policy, report):
             if not isinstance(manifest, dict):
                 record(report, path, "invalid manifest")
                 continue
-            for key in ("workspaces", "overrides", "peerDependencies", "resolutions", "packageManager",
-                        "engines", "patchedDependencies", "bundledDependencies"):
+            if "packageManager" in manifest and not (path in bun_manifests and pins.bun_manager(manifest)):
+                record(report, path, "package.json packageManager")
+            if "engines" in manifest:
+                engines = manifest["engines"]
+                runtime = next(iter(engines)) if isinstance(engines, dict) and len(engines) == 1 else None
+                if (runtime in ("node", "bun") and isinstance(engines[runtime], str)
+                        and re.fullmatch(">=" + pins.TRIPLE, engines[runtime])):
+                    report.setdefault("acceptedSources", []).append(
+                        dict(path=path, source=f"{runtime.title()} compatibility minimum {engines[runtime]}"))
+                else:
+                    record(report, path, "package.json engines")
+            for key in ("workspaces", "overrides", "peerDependencies", "resolutions",
+                        "patchedDependencies", "bundledDependencies"):
                 if manifest.get(key):
                     record(report, path, "package.json " + key)
         if name in ("bun.lock", "bun.lockb"):
             continue
         stages = {"scratch"}
         lines = text.splitlines()
+        if google and path == "settings.gradle.kts" and path in configured:
+            google_found = google_repositories(text)
         if file.suffix in (".java", ".kt", ".kts") and "GenericContainer" in text:
             tracked = set(image_refs(path, text, images))
             for match in GENERIC_IMAGE.finditer(text):
@@ -203,6 +286,9 @@ def inspect(root, files, policy, report):
             def accepted(label):
                 report.setdefault("acceptedSources", []).append(dict(path=path, line=number, source=label))
 
+            if locks and re.search(r"\b(?:PIP|UV)_(?:(?:EXTRA_)?INDEX(?:_URL)?|FIND_LINKS|CONFIG_FILE|NO_INDEX)\b"
+                                   r"|--(?:extra-index-url|index-url|find-links|no-index|trusted-host)\b", line):
+                gap("registry configuration")
             if path == ".sdkmanrc" and not re.fullmatch(rf"java={pins.SDK}", raw):
                 gap("unsupported SDKMAN entry")
             if (workflow or name in ("action.yml", "action.yaml")) and re.match(
@@ -231,15 +317,19 @@ def inspect(root, files, policy, report):
             if name == "bunfig.toml" and re.search(r"\b(?:registry|scopes)\b", line):
                 gap("Bun registry override")
             if path in policy.get("gradle", {}).get("files", []):
-                if re.search(r"\b(?:(?:maven|ivy)\s*[{(]|mavenLocal\(|google\(|flatDir|jcenter\()", line):
+                if google and path != "settings.gradle.kts" and re.search(
+                        r"\b(?:repositories\b|(?:mavenCentral|gradlePluginPortal)\s*\()", line):
+                    gap("additional Gradle repository")
+                if (re.search(r"\b(?:(?:maven|ivy)\s*[{(]|mavenLocal\(|google\s*\(|flatDir|jcenter\()", line)
+                        and not (google_found and path == "settings.gradle.kts" and line == "google()")):
                     gap("additional Gradle repository")
                 if (re.search(r"\b(?:alias|includeBuild)\(|\blibs\.", line)
                         or (re.search(r"\b(?:files|fileTree)\(", line) and not task_files(lines, number, line))
                         or (re.match(r"^kotlin\(.+\)\s+version", line) and not re.fullmatch(gradle.PLUGIN, line))):
                     gap("indirect Gradle declaration")
                 if re.match(r"\w*(?:implementation|api|runtimeOnly|compileOnly|kapt|classpath|annotationProcessor)\(",
-                            line, re.I) and not re.match(r'^\w+\((?:platform\()?"[\w.-]+:[\w.-]+(?::'
-                                                        + gradle.VERSION + r')?"\)', line):
+                            line, re.I) and not (re.match(gradle.MODULE, line)
+                                                 or re.match(r'^\w+\((?:platform\()?"[\w.-]+:[\w.-]+"\)', line)):
                     gap("computed Gradle dependency")
                 if "com.microsoft.playwright.CLI" in line and '"install"' in text:
                     if re.search(r'^\s*\w+\("com\.microsoft\.playwright:playwright:'
@@ -274,12 +364,19 @@ def inspect(root, files, policy, report):
             if number <= continued or not (workflow or kind in ("container", "automation", "Gradle")
                     or file.suffix in (".sh", ".bash") or name in ("Makefile", "package.json")):
                 continue
-            if kind == "container" and line.endswith("\\"):
+            if (kind == "container" or file.suffix in (".sh", ".bash")) and line.endswith("\\"):
                 continued = number
                 while continued < len(lines) and lines[continued - 1].endswith("\\"):
                     continued += 1
                 line = " ".join(s.strip().removesuffix("\\") for s in lines[number - 1:continued])
             if INSTALL.search(line) or OS_SOURCE.search(line):
+                if number in (sdk_lines or {}).get(path, ()):
+                    continue
+                if kind == "container" and number > 1 and locked_install(line, lines[number - 2].strip(), locks):
+                    continue
+                if file.suffix in (".sh", ".bash") and line.startswith("docker run ") and docker_consumer(
+                        line, lines[:number - 1], set(image_refs(path, text, images))):
+                    continue
                 if workflow and line == "curl -fsSL 'https://get.sdkman.io?ci=true' | bash":
                     accepted("Unpinned SDKMAN CI installer")
                 elif not (workflow and line.startswith(("gh release download 'jdk-", "gh release download 'bun-v"))):
@@ -288,6 +385,8 @@ def inspect(root, files, policy, report):
                         gap(hint)
                     elif hint:
                         accepted(hint)
+    if google and not google_found:
+        record(report, "settings.gradle.kts", "additional Gradle repository")
     if helpers:
         digest = hashlib.sha256(json.dumps(selectors).encode()).hexdigest()
         if helpers.get("selectors") != digest:
