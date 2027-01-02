@@ -23,6 +23,9 @@ class AgeGuard implements DependencyResolutionListener {
             .findAll { it instanceof ModuleComponentIdentifier }
             .collect { "${it.group}:${it.module}:${it.version}".toString() }.toSet()
         def fresh = ids - checked
+        if (deps.name == "classpath") {
+            new File(state, "plugins").append(ids.join("\n") + "\n")
+        }
         if (!fresh.empty) {
             verify(deps.path, fresh.toList())
             checked.addAll(fresh)

@@ -65,6 +65,10 @@ images. Refresh the list when their inputs change, as described in `SETUP.md`.
 Use `helperOverrides` for `testcontainers.properties` (`name:tag` only).
 Keep `name:tag@sha256:…` in the tracking list. Confirm the resolved image
 on each consuming test classpath, including separate end-to-end suites.
+Check Bun `packageManager` pins alongside CI. Treat minimum Node versions as
+compatibility requirements. For Electron, compare the configured targets
+with the application build and verify the runtime archives as described in
+`SETUP.md`. Use Electron's npm release age for the corresponding binaries.
 
 1. **Inventory.** For a full update, inspect manifests, lockfiles, plugins,
    wrappers, tools, CI pins, container images and build-time downloads.
@@ -224,7 +228,9 @@ records specific exceptions, not independent verification: the standard
 unpinned SDKMAN CI installer, OS distribution packages, Playwright-managed installs, Micronaut image
 defaults and explicitly configured local Compose outputs. Check tool pins
 and the local image producer. Report `agentUpdates` even on `verified`:
-these images passed eligibility but need a code change outside the runner.
+these images, SDK tools or Python requirements passed eligibility but need
+a change outside the runner. For Python, regenerate and review the complete
+wheel locks on the configured interpreter and target platforms.
 During an authorized update, change the actual selector and its baseline
 together and test the result. A scan alone doesn't authorize updates.
 

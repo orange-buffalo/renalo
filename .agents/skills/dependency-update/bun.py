@@ -4,6 +4,7 @@ import math
 import re
 import time
 
+import electron
 from registry import npm_evidence, parallel, require, timestamp
 
 
@@ -23,15 +24,25 @@ def lock(folder):
     return packages
 
 
-def scan(root, path):
+def scan(root, path, report=None):
     manifest = json.loads((root / path / "package.json").read_text())
     resolved = lock(root / path)
+    direct_electron = False
     for section in ("dependencies", "devDependencies", "optionalDependencies"):
         for name, spec in manifest.get(section, {}).items():
             match = re.fullmatch(r"([~^]?)(\d+\.\d+\.\d+)", spec)
             require(match and resolved[name][0] == name, f"unsupported Bun spec {name}: {spec}")
-            yield dict(kind="bun", path=path, section=section, name=name, spec=spec,
-                       current=resolved[name][1], id=f"bun:{path}:{name}")
+            item = dict(kind="bun", path=path, section=section, name=name, spec=spec,
+                        current=resolved[name][1], id=f"bun:{path}:{name}")
+            if name == "electron":
+                direct_electron = True
+                item["integrity"] = resolved[name][2]
+            yield item
+    if report is not None and any(name == "electron" and (key != name or not direct_electron)
+                                  for key, (name, _, _) in resolved.items()):
+        report.setdefault("extensionsNeeded", []).append(dict(
+            path=str((root / path / "bun.lock").relative_to(root)),
+            source="Electron runtime outside the direct Bun dependency"))
 
 
 def delta(before, after, cutoff):
@@ -55,6 +66,9 @@ def apply(root, items, cutoff, command):
     files = {manifest, folder / "bun.lock"}
     for item in items:
         name = item["name"]
+        if name == "electron":
+            require(electron.verified(item, before[name], cutoff),
+                    "missing or stale Electron archive verification")
         old = item["spec"]
         require(old == data[item["section"]][name], "stale manifest")
         data[item["section"]][name] = old.rstrip("0123456789.") + item["latest"]
@@ -69,6 +83,9 @@ def apply(root, items, cutoff, command):
     command(["bun", "install", "--lockfile-only", "--ignore-scripts",
              f"--minimum-release-age={age}"], folder, {})
     after = lock(folder)
+    for key, row in after.items():
+        if row[0] == "electron" and row != before.get(key):
+            require(key == "electron" and key in pins, "unverified Electron runtime in resolved graph")
     for path, content in expected.items():
         require(path.read_bytes() == content, f"Bun modified verified input {path}")
     for item in unchanged:
@@ -77,5 +94,7 @@ def apply(root, items, cutoff, command):
     for item in items:
         require(after[item["name"]][:2] == (item["name"], item["latest"]),
                 "unexpected Bun resolution " + item["name"])
+        if item["name"] == "electron":
+            require(after["electron"][2] == item["electronIntegrity"], "Electron package changed after scan")
     checks = delta(before, after, cutoff)
     return {str(p.relative_to(root)) for p in files}, dict(packages=len(after), evidence=checks)

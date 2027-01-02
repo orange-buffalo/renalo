@@ -17,7 +17,7 @@ and runner follow-up procedure in `SKILL.md` for gaps or failures.
 For live eligibility without a build gate, set `"gate":{"type":"inventory-only"}`
 with the real `base` and reviewed inputs. This allows `scan`, never
 `verify`, `run` or `resume`. Scanning contacts registries and writes reports.
-These adapters query public npm, Maven Central, the Gradle Plugin Portal,
+These adapters query public npm, PyPI, Maven Central, optionally Google Maven and the Android SDK, the Gradle Plugin Portal,
 official Gradle endpoints, GitHub and Docker Hub. Only configure public projects using those
 sources. Example `.agents/dependencies.json`:
 
@@ -179,9 +179,9 @@ with `read:packages`. Missing evidence defers it; build time doesn't qualify.
    During an authorized update do this in the same session. Only escalate
    actual unsupported sources, not an expected fingerprint change.
 
-Eligible helper and builder changes appear in `agentUpdates`. They aren't
+Eligible helper, builder, Python and Android SDK changes appear in `agentUpdates`. They aren't
 auto-applied or eligible for alignment groups. `verify` covers only the
-automatic subset. If there is none, or if `run` finds any eligible image
+automatic subset. If there is none, or if `run` finds any eligible pin
 requiring edits, the runner returns `agent-updates-required` before writing
 any candidate. On an authorized `run`, continue manually with all eligible
 items in this report's `plan.json`, using the same base and cutoff. If the
@@ -207,6 +207,27 @@ entries appear in `manualSources`; changed declarations require review.
   also sets the age on lock-only resolution, disables scripts and validates
   actual new versions and integrity against npm, including transitive rows.
   Use frozen installs in CI.
+- In a configured Bun root, `packageManager: "bun@1.4.4"` is an exact
+  `tool:bun` pin. Keep all such pins and any configured Bun workflow
+  version aligned. The same npm, GitHub release, archive and age checks
+  apply. A single `engines` minimum such as `{"node": ">=22.12.0"}` or
+  `{"bun": ">=1.3.0"}` is a compatibility constraint. Check the installed
+  runtime against it when testing. Exact pins, other ranges and mixed
+  declarations need separate review.
+- For a direct `electron` dependency, map each Bun root to the targets
+  you actually package, for example `"electron": {".": ["linux-x64",
+  "linux-arm64"]}`. Compare this list with the packaging scripts. Review
+  other platforms, mirrors, custom downloads and overrides separately.
+  Inventory reports `electronTargets` without contacting GitHub. With
+  authenticated `gh`, a live scan verifies both the locked and highest
+  stable versions. Check `electronArchives` on the Bun item in `plan.json`.
+  The archive bytes must match the official GitHub asset SHA-256,
+  `SHASUMS256.txt` and the checksums in the integrity-verified npm package.
+  The runner caches ZIPs by digest in the private `electron-archives`
+  directory beside the reports and rehashes them on reuse. Remove unused
+  ZIPs between runs. Electron's npm release sets the cooldown. Missing
+  evidence defers the pin. Smoke-test the actual packaged application:
+  another installer can use a different cache or distribution.
 - Gradle: pin the official `-bin.zip` distribution with `distributionSha256Sum`.
   For the initial **reviewed** graph only, run
   `./gradlew --no-configuration-cache --refresh-dependencies --write-verification-metadata sha256 help`
@@ -234,12 +255,102 @@ entries appear in `manualSources`; changed declarations require review.
   distribution/JAR checksums. The strict task dry run checks configuration;
   actual task execution is the build gate. Task-only resolutions missing
   from the inventory must fail strict verification.
+- For Android builds, include `settings.gradle.kts`, the root build and
+  each module build in `gradle.files`. Set `gradle.googleMaven` to `true`
+  only for public coordinates. This sends lookups to Google Maven first,
+  then Maven Central, then the Gradle Plugin Portal for plugin markers
+  and plugin classpath components. For manual `gradle.delta` checks pass
+  `google=True` and `plugins` with the resolved plugin classpath coordinates
+  (`group:name:version`). For each added file the runner verifies the
+  SHA-256 and date together at the repository supplying the component POM.
+  For components with `.module` metadata in the verification inventory,
+  the runner checks its SHA-256 before resolving logical artifact names.
+  It accepts a unique mapping within that directory or the matching
+  Guava JRE-to-Android sibling JAR. The actual artifact must still pass
+  the same hash and age checks.
+  Use matching `repositories` blocks in `pluginManagement` and
+  `dependencyResolutionManagement`: put `google()` and `mavenCentral()`
+  on separate lines in that order. End only the plugin list with
+  `gradlePluginPortal()`. Require `repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)`
+  before the dependency repositories. Other repository blocks, block
+  comments and multiline strings in settings need review. Single-line
+  non-interpolated `Regex` literals are supported. Only a 404 permits
+  trying the next repository for a component.
+  Set `ANDROID_HOME` to the installed SDK for isolated Gradle builds.
+- Put `buildToolsVersion = "X.Y.Z"` on its own line. With `googleMaven`
+  enabled, the scanner selects the highest stable Android Build Tools
+  release in Google's SDK catalog. It verifies the Linux archive size
+  and catalog checksum, records SHA-256 and checks its `Last-Modified`
+  date. For an authorized update, confirm plugin compatibility, install
+  the verified SDK package, edit the literal pin and run the Android gate.
+  This is an agent edit, not an automatic SDK installation.
+- The scanner tracks `jacoco { toolVersion = "…" }` or `jacoco.toolVersion = "…"` via
+  `org.jacoco:org.jacoco.agent`. Verify the matching report libraries in
+  the resolved graph. It keeps Guava's `-android` track, recognizes
+  `org.json:json` dates (`YYYYMMDD`) and audits existing AndroidX
+  `-alphaNN`, `-betaNN` and `-rcNN` pins until a stable successor exists.
+  A stable release with the same numeric version qualifies. Never update
+  to a newer preview or roll back to an older stable version.
 - Compare `plan.json` with the real inventory at onboarding and after build
   changes. Recognizers are intentionally narrow. Version catalogs, computed
   pins, nonnumeric stable schemes, private registries and workspaces need
   separate coverage. External downloads
   outside Gradle/Bun resolution aren't in these graphs. Track them manually
   until supported. No independent churn of transitive versions.
+
+## Python wheel locks and standalone Android SDKs
+
+Configure Python locks, Android installers or both for reviewed public inputs:
+
+```json
+{
+  "python": {
+    "version": "3.12",
+    "glibc": "2.36",
+    "platforms": ["linux/amd64", "linux/arm64"],
+    "inputs": ["requirements.in", "test-requirements.in"]
+  },
+  "androidArchives": ["scripts/sdk.sh", "scripts/tools.py"],
+  "androidInstallerReviews": {"scripts/tools.py": "<reviewed file SHA-256>"}
+}
+```
+
+- Pin public PyPI distributions as `name[extra]==X.Y.Z` or `name==X.Y`
+  with numeric versions. List included files first. A relative
+  `-r requirements.in` includes an earlier input in the same directory.
+  Each adjacent `.lock` lists the resolved distributions without extras,
+  exact versions and `--hash=sha256:…` wheel hashes. Included rows and
+  shared pins must agree. Do not use alternate indexes or direct URLs.
+- Live scans compare every locked hash with non-yanked PyPI wheel metadata.
+  Lock-only rows check the installed release; only direct inputs get upgrade
+  candidates. For the newest stable release the cutoff covers all non-yanked
+  wheels. Require compatible wheels for each target (CPython, pure Python
+  or supported manylinux tags) and review any unknown metadata. This does
+  not resolve extras or prove that the transitive graph is complete.
+  When authorized, resolve from the changed inputs with binary-only pip on
+  each target, constrain the test graph to production, regenerate both locks
+  and verify the graph, hashes and all new upload dates at the original cutoff.
+  Install with `--require-hashes --only-binary=:all:` and run affected tests.
+  Docker detection expects `COPY path/requirements.lock ./` immediately
+  followed by `RUN pip install` with both flags and `-r requirements.lock`.
+- For Google SDK archives list shell installers using `set -euo pipefail`,
+  a simple setup, consecutive literal HTTPS `curl` downloads and an immediate
+  `sha256sum -c` here-document before unpacking, or Python scripts
+  with literal `REPO` and `PACKAGES` tuples of (filename, SHA-256, destination).
+  The live scan reads Google's stable catalogs and streams archive bytes,
+  potentially several GB, without extraction or execution. Check the catalog
+  checksum and size, installed SHA-256, and candidate `Last-Modified` date.
+  For every Python installer review the entire script, including dynamic
+  sources and subprocesses. Verify each download comes from the declared
+  source and any checksum mismatch stops execution before extraction or use.
+  Only then record the file's `sha256sum` in `androidInstallerReviews`.
+  A missing or changed fingerprint reopens coverage and stops automatic
+  updates. Review changes before replacing it, including after pin edits.
+  Static hints cannot establish runtime behavior.
+  Keep the pinned Android API and Build Tools major. Review Linux x64
+  emulator builds, platform tools and default x86_64 system images separately.
+  Align any Gradle Build Tools pin. Change URLs, hashes and selectors together
+  on an authorized update and follow the project's device and test restrictions.
 
 ## SDKMAN
 
@@ -446,11 +557,27 @@ Example policy fragment:
   For Ubuntu, check Canonical's supported releases (`changelogs.ubuntu.com/meta-release`),
   keep LTS images on LTS and review release migrations. Docker Hub can
   list development tags ahead of release. For Bun and Temurin require the
-  matching tool release tag. For other Docker Hub images
+  matching tool release tag. For other numeric Docker Hub images
   query the public Docker Registry v2 tag list with an anonymous pull token.
   An incomplete list blocks selection. Check Docker Hub's exact manifest digest and
   `tag_last_pushed`, including same-tag rebuilds. `reviewMajor:true` flags
   untested migrations without falling back. Group related runtime/tool pins.
+- For Debian Bookworm slim use `{"path":"Dockerfile","name":"debian",
+  "fixedTag":"bookworm-slim","platforms":["linux/amd64","linux/arm64"]}`.
+  Pin `debian:bookworm-slim@sha256:…` in the Dockerfile. Only digest
+  refreshes of that tag are eligible. Review distribution changes separately.
+  Declare at least one required platform. The scanner checks that exact
+  tag directly. The index and each required platform must pass the cooldown.
+  Other named channels are unsupported.
+- For numeric Docker Hub tags, `versionLine` such as `"3.12"` keeps a
+  three-part pin on its required major and minor. Set `platforms` on each
+  image to the required subset of `["linux/amd64","linux/arm64"]`.
+  Check the index and each platform digest and push time. The latest push
+  controls eligibility. An installed index still cooling requires review.
+  Missing or ambiguous platform data defers the pin.
+  Keep a script's image in a single literal assignment and quote its use.
+  For a local test stage, build the exact tag first and pass `--pull=never`
+  to `docker run` so a missing build cannot fall back to a registry.
 - When tests inject a locally built image into Compose, trace its producer
   first. For a literal `image: ${APP_IMAGE}`, set `delivery.composeBuildOutputs`
   to `{"test/compose.yml":"APP_IMAGE"}` with the exact path and variable.
